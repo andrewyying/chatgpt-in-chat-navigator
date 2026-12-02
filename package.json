@@ -4,7 +4,7 @@
   "private": true,
   "description": "Chrome extension: jump between questions, fold long answers, stay focused.",
   "scripts": {
-    "test": "node tools/test-turn-order.js && node tools/test-dom-adapter.js && node tools/test-content-smoke.js && node tools/test-api-index.js && node tools/test-conversation-switch.js"
+    "test": "node tools/test-turn-order.js && node tools/test-dom-adapter.js && node tools/test-content-smoke.js && node tools/test-api-index.js && node tools/test-conversation-switch.js && node tools/test-octane-long.js"
   },
   "devDependencies": {
     "jsdom": "^26.0.0"

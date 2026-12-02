@@ -608,29 +608,58 @@
     return min === Infinity ? null : { min, max };
   }
 
+  // Which slice of the sidebar index is mounted, expressed as positions in
+  // currentIndex. The DOM-only counterpart to mountedApiRange: when the API
+  // is unavailable (anonymous chats, a failed fetch) the hunt still needs to
+  // know whether the target sits above or below the mounted window, and the
+  // index entries that still hold a live element are exactly that window.
+  function mountedIndexRange() {
+    let min = Infinity;
+    let max = -Infinity;
+    for (let i = 0; i < currentIndex.length; i++) {
+      if (!currentIndex[i].el?.isConnected) continue;
+      if (i < min) min = i;
+      if (i > max) max = i;
+    }
+    return min === Infinity ? null : { min, max };
+  }
+
   // Bisect on scroll position until the wanted turn mounts. Each pass compares
   // the target against the range currently on screen, so it converges in a few
-  // steps instead of crawling the thread.
+  // steps instead of crawling the thread. Positions come from the conversation
+  // API when it answered, and from the sidebar index itself when it didn't —
+  // without that second source the hunt used to give up after a single guess,
+  // which is what "clicking does nothing" looked like in long anonymous chats.
   async function huntForMessage(entry) {
     if (!entry.messageId) return null;
     const scroller = findScroller();
     if (scroller.scrollHeight - scroller.clientHeight <= 0) return null;
 
-    const total = apiOrder?.size || currentIndex.length || 1;
-    const position = entry.apiIndex != null ? entry.apiIndex : Math.max(0, currentIndex.indexOf(entry));
+    const useApi = !!(apiOrder && entry.apiIndex != null);
+    const total = useApi ? apiOrder.size : currentIndex.length || 1;
+    const position = useApi ? entry.apiIndex : Math.max(0, currentIndex.indexOf(entry));
     let lo = 0;
     let hi = 1;
     let guess = Math.min(1, Math.max(0, position / Math.max(1, total - 1)));
+    // Last resort when neither source can say where the target is relative
+    // to the mounted window: sweep the thread in a few large steps.
+    const sweep = [guess, 0.15, 0.85, 0.35, 0.65, 0.5, 0, 1];
+    let sweepIdx = 0;
 
     for (let attempt = 0; attempt < HUNT_ATTEMPTS; attempt++) {
       scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) * guess;
       const found = await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS);
       if (found) return found;
 
-      const range = mountedApiRange();
-      if (!range || entry.apiIndex == null) break;
-      if (entry.apiIndex < range.min) hi = guess;
-      else if (entry.apiIndex > range.max) lo = guess;
+      const range = useApi ? mountedApiRange() : mountedIndexRange();
+      if (!range) {
+        sweepIdx++;
+        if (sweepIdx >= sweep.length) break;
+        guess = sweep[sweepIdx];
+        continue;
+      }
+      if (position < range.min) hi = guess;
+      else if (position > range.max) lo = guess;
       else break; // in range but absent — scrolling more won't help
       guess = (lo + hi) / 2;
     }

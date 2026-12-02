@@ -27,31 +27,22 @@ var CGXApi = (function () {
     return m ? m[1] : null;
   }
 
-  // One controller that trips on either the caller's abort or our timeout.
-  function linkedSignal(external, ms) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), ms);
-    if (external) {
-      if (external.aborted) ctrl.abort();
-      else external.addEventListener("abort", () => ctrl.abort(), { once: true });
-    }
-    return { signal: ctrl.signal, done: () => clearTimeout(timer) };
-  }
-
   async function getJson(url, { signal, headers } = {}) {
-    const link = linkedSignal(signal, REQUEST_TIMEOUT_MS);
+    // Native combined signal: our timeout, or the caller's abort, whichever
+    // fires first. (AbortSignal.any/timeout are platform APIs since
+    // Chrome 116 — no hand-rolled controller needed.)
+    const signals = [AbortSignal.timeout(REQUEST_TIMEOUT_MS)];
+    if (signal) signals.push(signal);
     try {
       const res = await fetch(url, {
         credentials: "include",
         headers: { accept: "application/json", ...(headers || {}) },
-        signal: link.signal
+        signal: AbortSignal.any(signals)
       });
       if (!res.ok) return { ok: false, status: res.status, data: null };
       return { ok: true, status: res.status, data: await res.json() };
     } catch {
       return { ok: false, status: 0, data: null };
-    } finally {
-      link.done();
     }
   }
 

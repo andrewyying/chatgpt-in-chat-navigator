@@ -15,7 +15,7 @@
   "content_scripts": [
     {
       "matches": ["https://chatgpt.com/*"],
-      "js": ["src/chatgpt-dom.js", "src/turn-order.js", "src/conversation-api.js", "content.js"],
+      "js": ["src/chatgpt-dom.js", "src/title.js", "src/turn-order.js", "src/conversation-api.js", "content.js"],
       "css": ["styles.css"],
       "run_at": "document_idle"
     }

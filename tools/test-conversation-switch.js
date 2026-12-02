@@ -131,11 +131,13 @@ function boot({ apiDelayMs = 40 } = {}) {
         get(keys, cb) {
           const out = {};
           for (const k of [].concat(keys)) if (k in store) out[k] = store[k];
-          cb(out);
+          if (cb) cb(out);
+          return Promise.resolve(out);
         },
         set(obj, cb) {
           Object.assign(store, obj);
           if (cb) cb();
+          return Promise.resolve();
         }
       }
     }

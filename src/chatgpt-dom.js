@@ -480,9 +480,7 @@ var CGXDom = (function () {
   return {
     ROLE_USER,
     ROLE_ASSISTANT,
-    ASSISTANT_CONTENT_CASCADE,
     ATTACHMENT_SELECTOR,
-    MESSAGE_HINT_SELECTOR,
     assistantContent,
     containsMessage,
     conversationRoot,

@@ -23,7 +23,7 @@ var CGXApi = (function () {
 
   function conversationIdFromPath(pathname) {
     const path = pathname == null ? location.pathname : pathname;
-    const m = /\/c\/([^/?#]+)/.exec(path);
+    const m = /\/(?:c|uc)\/([^/?#]+)/.exec(path);
     return m ? m[1] : null;
   }
 

@@ -882,7 +882,7 @@
   }
 
   function findScroller() {
-    const anchor = document.querySelector("[data-message-id]") || CGXDom.conversationRoot();
+    const anchor = document.querySelector("[data-message-id]") || document.querySelector("[data-message-role]") || CGXDom.conversationRoot();
     let el = anchor?.parentElement;
     while (el && el !== document.body) {
       if (el.scrollHeight > el.clientHeight + 32) {
@@ -902,6 +902,9 @@
     // order. Callers need the message itself when it exists — it is what the
     // turn scan yields, and what expanding the answer below it keys off.
     return (
+      // Octane shell: the turn element itself carries the message id as its
+      // element id, tagged with data-message-role.
+      document.querySelector(`[data-message-role][id="${safe}"]`) ||
       document.querySelector(`[data-message-id="${safe}"]`) ||
       // Placeholder that survives when the message itself is unmounted; still
       // worth scrolling to.
@@ -914,8 +917,8 @@
     if (!apiOrder) return null;
     let min = Infinity;
     let max = -Infinity;
-    for (const el of document.querySelectorAll("[data-message-id]")) {
-      const pos = apiOrder.get(el.getAttribute("data-message-id"));
+    for (const el of document.querySelectorAll("[data-message-id], [data-message-role]")) {
+      const pos = apiOrder.get(el.getAttribute("data-message-id") || el.id);
       if (pos == null) continue;
       if (pos < min) min = pos;
       if (pos > max) max = pos;
@@ -1050,7 +1053,7 @@
     if (staleMessageKeys && staleForPath === targetPath) return;
     staleForPath = targetPath;
     const keys = new Set();
-    for (const el of document.querySelectorAll("[data-message-id], [data-turn-id]")) {
+    for (const el of document.querySelectorAll("[data-message-id], [data-turn-id], [data-message-role]")) {
       const key = CGXDom.stableKey(el);
       if (key) keys.add(key);
     }

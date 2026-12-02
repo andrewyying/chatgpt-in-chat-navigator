@@ -329,6 +329,48 @@ const COMPOSER = `
   );
 }
 
+// --- Fixture O: Octane shell markup, captured live Dec 2026 ---------------
+// ChatGPT's new shell dropped every classic marker: no data-message-author-
+// role, no conversation-turn testid, no data-message-id, no .markdown class.
+// Turns are <li data-message-role> children of the transcript <ol>, the
+// message id is the element's own id, and the answer body is tagged with
+// data-assistant-markdown(-root). Structure below mirrors the live capture
+// (long hash class strings omitted — the adapter never read them).
+{
+  const uidUser = "16129ffa-467d-40bc-bdd0-7fc610c61be2";
+  const uidBot = "8dae9ea6-ec56-4e6a-93b7-e1751dd78966";
+
+  mount(`
+    <section aria-label="Conversation" data-conversation-id="6b108acc-8ff0-83ea-95a3-bcf54c21cff5">
+      <ol aria-label="Conversation" data-conversation-transcript="">
+        <li data-message-role="user" id="${uidUser}">
+          <h4></h4>
+          <div>What is a pointer in C++?</div>
+        </li>
+        <li data-message-role="assistant" id="${uidBot}" data-assistant-content-started="" data-message-complete="">
+          <h4></h4>
+          <div data-assistant-markdown-root="">
+            <div data-assistant-markdown=""><p>A pointer stores an address.</p></div>
+          </div>
+          <div data-assistant-message-actions=""></div>
+        </li>
+      </ol>
+    </section>
+    ${COMPOSER}
+  `, "https://chatgpt.com/uc/6b108acc-8ff0-83ea-95a3-bcf54c21cff5");
+
+  const scan = CGXDom.scanTurns();
+  eq("O: strategy is the message-role attribute", scan.strategy, "message-role");
+  eq("O: one user turn", scan.user.length, 1);
+  eq("O: one assistant turn", scan.assistant.length, 1);
+  check("O: user text found", scan.user[0].textContent.includes("What is a pointer in C++?"));
+  eq("O: stable key is the element id", CGXDom.stableKey(scan.user[0]), uidUser);
+  eq("O: stable key for assistant", CGXDom.stableKey(scan.assistant[0]), uidBot);
+  check("O: collapse target is the markdown root", CGXDom.assistantContent(scan.assistant[0])?.hasAttribute("data-assistant-markdown-root"));
+  check("O: turn node is message-like", CGXDom.looksLikeMessage(scan.user[0]));
+  check("O: anonymous /uc/ route is a chat route", CGXDom.isChatRoute("/uc/6b108acc-8ff0-83ea-95a3-bcf54c21cff5"));
+}
+
 // --- Composer detection ----------------------------------------------------
 {
   const dom = mount(`

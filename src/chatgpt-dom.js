@@ -21,6 +21,9 @@ var CGXDom = (function () {
   // Markers that identify an assistant answer body. Ordered most- to
   // least-specific; the first hit wins when picking a collapse target.
   const ASSISTANT_CONTENT_CASCADE = [
+    // Octane shell (Dec 2026): the answer body is tagged, not classed.
+    "[data-assistant-markdown-root]",
+    "[data-assistant-markdown]",
     ".markdown",
     "[data-message-content]",
     "[data-testid='markdown-content']",
@@ -76,6 +79,7 @@ var CGXDom = (function () {
 
   // Anything that marks an element as living inside a conversation turn.
   const TURN_HOST_SELECTOR = [
+    "[data-message-role]",
     "[data-message-author-role]",
     "[data-message-id]",
     "[data-turn-id]",
@@ -92,6 +96,7 @@ var CGXDom = (function () {
   // Deliberately broad: this only decides whether a DOM mutation is worth a
   // (debounced) rescan, so a false positive costs far less than a miss.
   const MESSAGE_HINT_ATTRS = [
+    "data-message-role",
     "data-message-author-role",
     "data-message-id",
     "data-turn-id",
@@ -145,7 +150,8 @@ var CGXDom = (function () {
     const path = pathname == null ? location.pathname : pathname;
     // Standalone chats (/c/<id>) and chats inside a project or GPT
     // (/g/<slug>/c/<id>, /project/<id>/c/<id>) all contain a /c/ segment.
-    return /\/c\/[^/]+/.test(path);
+    // Anonymous chats in the Octane shell live under /uc/<uuid> instead.
+    return /\/(?:c|uc)\/[^/]+/.test(path);
   }
 
   function intFromAttr(el, name) {
@@ -172,6 +178,7 @@ var CGXDom = (function () {
     if (!el || el.nodeType !== 1) return null;
 
     const direct =
+      normalizeRole(el.getAttribute?.("data-message-role")) ||
       normalizeRole(el.getAttribute?.("data-message-author-role")) ||
       normalizeRole(el.getAttribute?.("data-turn")) ||
       normalizeRole(el.getAttribute?.("data-author-role")) ||
@@ -272,6 +279,9 @@ var CGXDom = (function () {
   // Ordered cascade of ways to find conversation turns. `probe` runs cheaply
   // and the first strategy that yields usable turns is remembered.
   const TURN_STRATEGIES = [
+    // Octane shell (Dec 2026): turns are <li data-message-role> children of
+    // the transcript list; every classic attribute below is gone there.
+    { name: "message-role", select: () => document.querySelectorAll("[data-message-role]") },
     { name: "author-role", select: () => document.querySelectorAll("[data-message-author-role]") },
     { name: "turn-attr", select: () => document.querySelectorAll("[data-turn='user'], [data-turn='assistant']") },
     // Deliberately tag-agnostic. This used to be pinned to `article`, and
@@ -381,6 +391,10 @@ var CGXDom = (function () {
   // collapse state. Falls back to null so the caller can mint its own id.
   function stableKey(el) {
     if (!el) return null;
+    // Octane shell: the turn <li> carries the message id as its element id.
+    if (el.hasAttribute?.("data-message-role") && el.id) return el.id;
+    const roleHost = el.closest?.("[data-message-role]");
+    if (roleHost && roleHost.id) return roleHost.id;
     for (const name of ["data-message-id", "data-turn-id"]) {
       const own = el.getAttribute?.(name);
       if (own) return own;

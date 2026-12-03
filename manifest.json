@@ -1,10 +1,14 @@
 {
   "manifest_version": 3,
   "name": "ChatGPT Navigator - Jump Between Questions, Fold Long Answers, Stay Focused",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Jump between questions. Fold long answers. Stay focused.",
-  "permissions": ["storage"],
-  "host_permissions": ["https://chatgpt.com/*"],
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://chatgpt.com/*"
+  ],
   "action": {
     "default_icon": {
       "16": "icons/icon16.png",
@@ -14,9 +18,19 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://chatgpt.com/*"],
-      "js": ["src/chatgpt-dom.js", "src/title.js", "src/turn-order.js", "src/conversation-api.js", "content.js"],
-      "css": ["styles.css"],
+      "matches": [
+        "https://chatgpt.com/*"
+      ],
+      "js": [
+        "src/chatgpt-dom.js",
+        "src/title.js",
+        "src/turn-order.js",
+        "src/conversation-api.js",
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
       "run_at": "document_idle"
     }
   ],

@@ -564,7 +564,11 @@
   }
 
   function findScroller() {
-    const anchor = document.querySelector("[data-message-id]") || document.querySelector("[data-message-role]") || CGXDom.conversationRoot();
+    const anchor =
+      document.querySelector("[data-message-id]") ||
+      document.querySelector("[data-message-role]") ||
+      document.querySelector("[data-conversation-role]") ||
+      CGXDom.conversationRoot();
     let el = anchor?.parentElement;
     while (el && el !== document.body) {
       if (el.scrollHeight > el.clientHeight + 32) {
@@ -588,6 +592,14 @@
       // element id, tagged with data-message-role.
       document.querySelector(`[data-message-role][id="${safe}"]`) ||
       document.querySelector(`[data-message-id="${safe}"]`) ||
+      // App shell: messages are keyed by the pair's data-turn-key; the
+      // assistant's key carries the ":a" scope stableKey gave it.
+      (messageId.endsWith(":a")
+        ? document.querySelector(
+            `[data-turn-key="${safeAttrSelector(messageId.slice(0, -2))}"] [data-conversation-role="assistant"]`
+          )
+        : document.querySelector(`[data-turn-key="${safe}"] [data-conversation-role="user"]`) ||
+          document.querySelector(`[data-turn-key="${safe}"]`)) ||
       // Placeholder that survives when the message itself is unmounted; still
       // worth scrolling to.
       document.querySelector(`[data-turn-id-container="${safe}"]`)
@@ -599,8 +611,10 @@
     if (!apiOrder) return null;
     let min = Infinity;
     let max = -Infinity;
-    for (const el of document.querySelectorAll("[data-message-id], [data-message-role]")) {
-      const pos = apiOrder.get(el.getAttribute("data-message-id") || el.id);
+    for (const el of document.querySelectorAll("[data-message-id], [data-message-role], [data-conversation-role]")) {
+      const pos = apiOrder.get(
+        el.getAttribute("data-message-id") || el.id || el.closest?.("[data-turn-key]")?.getAttribute("data-turn-key")
+      );
       if (pos == null) continue;
       if (pos < min) min = pos;
       if (pos > max) max = pos;
@@ -764,7 +778,7 @@
     if (staleMessageKeys && staleForPath === targetPath) return;
     staleForPath = targetPath;
     const keys = new Set();
-    for (const el of document.querySelectorAll("[data-message-id], [data-turn-id], [data-message-role]")) {
+    for (const el of document.querySelectorAll("[data-message-id], [data-turn-id], [data-message-role], [data-conversation-role]")) {
       const key = CGXDom.stableKey(el);
       if (key) keys.add(key);
     }
@@ -1073,6 +1087,7 @@
     return (
       node.getAttribute?.("data-message-id") ||
       node.getAttribute?.("data-turn-id") ||
+      node.closest?.("[data-turn-key]")?.getAttribute?.("data-turn-key") ||
       node.getAttribute?.(`data-${EXT_NS}-id`) ||
       node.id ||
       `i${idx}`

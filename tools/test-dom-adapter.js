@@ -406,6 +406,60 @@ const COMPOSER = `
   check("edit mode: turn is not mistaken for the composer", !CGXDom.isComposer(editing));
 }
 
+// --- Fixture L: logged-in "app shell" markup, captured live Dec 2026 -------
+// A third shell, served to logged-in users: no data-message-role, no
+// data-message-author-role, no data-message-id, no .markdown. Turns mount
+// as Q+A *pairs* under [data-virtualized-turn] containers keyed by
+// data-turn-key (= the prompt's message id); each message inside carries
+// data-conversation-role, user bubbles carry data-user-message-bubble, and
+// answer bodies carry data-response-body / a prose class. Only a few pairs
+// are mounted at once. Structure mirrors the live probe census (long hash
+// class strings omitted — the adapter never read them).
+const APP_SHELL_PAIR = (key, q, a, rid) => `
+  <div data-virtualized-turn data-turn-key="${key}" data-accepted-prompt-id="${key}">
+    <div data-conversation-role="user" data-chatgpt-search-unit-key="${key}:0:user">
+      <div data-user-message-bubble="true" data-user-message-has-prompt="true">
+        <div>${q}</div>
+      </div>
+    </div>
+    <div data-conversation-role="assistant" data-talvt-turn-state="complete" data-chatgpt-search-unit-key="${key}:1:assistant">
+      <div data-response-body="${rid}">
+        <div class="prose" data-markdown-text-style="assistant-message"><p>${a}</p></div>
+      </div>
+    </div>
+  </div>`;
+
+{
+  mount(`
+    <div class="thread-scroll-container">
+      <div class="flex flex-col">
+        ${APP_SHELL_PAIR("prompt-1", "What is a pointer in C++?", "A pointer stores an address.", "resp-1")}
+        ${APP_SHELL_PAIR("prompt-2", "What is a reference?", "A reference is an alias.", "resp-2")}
+      </div>
+    </div>
+    <div data-composer-input><div contenteditable="true" data-placeholder="Ask ChatGPT"></div></div>
+  `);
+
+  const scan = CGXDom.scanTurns();
+  eq("L: strategy is conversation-role", scan.strategy, "conversation-role");
+  eq("L: two user turns (not pairs)", scan.user.length, 2);
+  eq("L: two assistant turns", scan.assistant.length, 2);
+  eq("L: user text", scan.user[0].textContent.trim(), "What is a pointer in C++?");
+  eq("L: stable key is the turn key", CGXDom.stableKey(scan.user[0]), "prompt-1");
+  check(
+    "L: assistant key is pair-scoped, distinct from the user's",
+    CGXDom.stableKey(scan.assistant[0]) !== CGXDom.stableKey(scan.user[0]) &&
+      String(CGXDom.stableKey(scan.assistant[0])).startsWith("prompt-1"),
+    `user=${CGXDom.stableKey(scan.user[0])} assistant=${CGXDom.stableKey(scan.assistant[0])}`
+  );
+  check(
+    "L: collapse target is the response body",
+    CGXDom.assistantContent(scan.assistant[0])?.hasAttribute("data-response-body")
+  );
+  check("L: turn node is message-like", CGXDom.looksLikeMessage(scan.user[0]));
+  check("L: composer is not a turn", !scan.turns.some((t) => CGXDom.isComposer(t.el)));
+}
+
 // --- Route detection -------------------------------------------------------
 {
   check("standalone chat is a chat route", CGXDom.isChatRoute("/c/68a1f2"));

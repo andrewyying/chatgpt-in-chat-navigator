@@ -24,6 +24,8 @@ var CGXDom = (function () {
     // Octane shell (Dec 2026): the answer body is tagged, not classed.
     "[data-assistant-markdown-root]",
     "[data-assistant-markdown]",
+    // Logged-in app shell (Dec 2026): the answer body carries its response id.
+    "[data-response-body]",
     ".markdown",
     "[data-message-content]",
     "[data-testid='markdown-content']",
@@ -46,6 +48,7 @@ var CGXDom = (function () {
 
   // Markers that only ever appear on a user turn.
   const USER_BUBBLE_SELECTOR = [
+    "[data-user-message-bubble]",
     "[data-testid='user-message']",
     "[data-message-author-role='user']",
     "[class*='user-message-bubble']",
@@ -79,6 +82,9 @@ var CGXDom = (function () {
 
   // Anything that marks an element as living inside a conversation turn.
   const TURN_HOST_SELECTOR = [
+    "[data-conversation-role]",
+    "[data-virtualized-turn]",
+    "[data-turn-key]",
     "[data-message-role]",
     "[data-message-author-role]",
     "[data-message-id]",
@@ -96,6 +102,9 @@ var CGXDom = (function () {
   // Deliberately broad: this only decides whether a DOM mutation is worth a
   // (debounced) rescan, so a false positive costs far less than a miss.
   const MESSAGE_HINT_ATTRS = [
+    "data-conversation-role",
+    "data-turn-key",
+    "data-virtualized-turn",
     "data-message-role",
     "data-message-author-role",
     "data-message-id",
@@ -178,6 +187,7 @@ var CGXDom = (function () {
     if (!el || el.nodeType !== 1) return null;
 
     const direct =
+      normalizeRole(el.getAttribute?.("data-conversation-role")) ||
       normalizeRole(el.getAttribute?.("data-message-role")) ||
       normalizeRole(el.getAttribute?.("data-message-author-role")) ||
       normalizeRole(el.getAttribute?.("data-turn")) ||
@@ -185,10 +195,14 @@ var CGXDom = (function () {
       normalizeRole(el.getAttribute?.("data-role"));
     if (direct) return direct;
 
-    const inner = el.querySelector?.("[data-message-author-role], [data-turn='user'], [data-turn='assistant']");
+    const inner = el.querySelector?.(
+      "[data-conversation-role], [data-message-author-role], [data-turn='user'], [data-turn='assistant']"
+    );
     if (inner) {
       const innerRole =
-        normalizeRole(inner.getAttribute("data-message-author-role")) || normalizeRole(inner.getAttribute("data-turn"));
+        normalizeRole(inner.getAttribute("data-conversation-role")) ||
+        normalizeRole(inner.getAttribute("data-message-author-role")) ||
+        normalizeRole(inner.getAttribute("data-turn"));
       if (innerRole) return innerRole;
     }
 
@@ -279,6 +293,10 @@ var CGXDom = (function () {
   // Ordered cascade of ways to find conversation turns. `probe` runs cheaply
   // and the first strategy that yields usable turns is remembered.
   const TURN_STRATEGIES = [
+    // Logged-in app shell (Dec 2026): messages carry data-conversation-role
+    // inside [data-virtualized-turn] pair containers; every other attribute
+    // family below is gone there.
+    { name: "conversation-role", select: () => document.querySelectorAll("[data-conversation-role]") },
     // Octane shell (Dec 2026): turns are <li data-message-role> children of
     // the transcript list; every classic attribute below is gone there.
     { name: "message-role", select: () => document.querySelectorAll("[data-message-role]") },
@@ -391,6 +409,20 @@ var CGXDom = (function () {
   // collapse state. Falls back to null so the caller can mint its own id.
   function stableKey(el) {
     if (!el) return null;
+    // App shell: a Q+A pair shares one data-turn-key (the prompt's message
+    // id). The user message keys by it directly — that is also its API id,
+    // so DOM and API entries merge. The assistant message has no id of its
+    // own in this shell, so its key is the pair key scoped with ":a"; the
+    // pair would otherwise stamp both messages with the same identity.
+    const roleEl = el.hasAttribute?.("data-conversation-role") ? el : el.closest?.("[data-conversation-role]");
+    if (roleEl) {
+      const turnKey = roleEl.closest?.("[data-turn-key]")?.getAttribute?.("data-turn-key");
+      if (turnKey) {
+        return normalizeRole(roleEl.getAttribute("data-conversation-role")) === ROLE_ASSISTANT
+          ? `${turnKey}:a`
+          : turnKey;
+      }
+    }
     // Octane shell: the turn <li> carries the message id as its element id.
     if (el.hasAttribute?.("data-message-role") && el.id) return el.id;
     const roleHost = el.closest?.("[data-message-role]");

@@ -33,6 +33,17 @@ var CGXDom = (function () {
     "[class*='prose']"
   ];
 
+  // The subset of the cascade above that names an answer body outright,
+  // rather than sniffing at class names. styles.css folds these before the
+  // first paint, so only unambiguous markers belong here — a class-substring
+  // match in a global rule could fold something that is not an answer.
+  // tools/test-dom-adapter.js checks this list against styles.css.
+  const FOLDABLE_ANSWER_SELECTORS = [
+    "[data-response-body]",
+    "[data-assistant-markdown-root]",
+    "[data-assistant-markdown]"
+  ];
+
   // Buttons that only ever appear on an assistant turn.
   const ASSISTANT_ACTION_SELECTOR = [
     // Only answers record which model produced them.
@@ -85,6 +96,9 @@ var CGXDom = (function () {
     "[data-conversation-role]",
     "[data-virtualized-turn]",
     "[data-turn-key]",
+    "[data-final-response]",
+    "[data-accepted-prompt-id]",
+    "[data-response-body]",
     "[data-message-role]",
     "[data-message-author-role]",
     "[data-message-id]",
@@ -94,6 +108,33 @@ var CGXDom = (function () {
     "[data-turn='assistant']",
     "[data-testid^='conversation-turn-']"
   ].join(", ");
+
+  // The outermost element that still represents a single turn: the whole Q+A
+  // pair in the app shell, one message in Octane. Deliberately excludes the
+  // inner message markers ([data-accepted-prompt-id] and friends) that
+  // TURN_HOST_SELECTOR includes — a caller wanting the full vertical extent
+  // of a turn must not be handed the prompt at the top of it.
+  const TURN_BLOCK_SELECTOR = [
+    "[data-turn-key]",
+    "[data-virtualized-turn]",
+    "[data-testid^='conversation-turn-']",
+    "[data-message-role]",
+    "[data-message-id]",
+    "[data-turn-id-container]"
+  ].join(", ");
+
+  /**
+   * The whole turn an element belongs to, for measuring how tall it is.
+   *
+   * Scrolling by turns needs the turn's real extent. An answer carrying ten
+   * images runs to 3289px — measured — while the prompt above it is about a
+   * hundred, so aiming at the prompt when the turn is what you mean to clear
+   * leaves you still inside it.
+   */
+  function turnBlock(el) {
+    if (!el || el.nodeType !== 1) return el || null;
+    return el.closest?.(TURN_BLOCK_SELECTOR) || el;
+  }
 
   // Block-level tags used to locate an answer body when no class/attribute
   // marker matches — the common ancestor of these is the readable content.
@@ -105,6 +146,8 @@ var CGXDom = (function () {
     "data-conversation-role",
     "data-turn-key",
     "data-virtualized-turn",
+    "data-final-response",
+    "data-accepted-prompt-id",
     "data-message-role",
     "data-message-author-role",
     "data-message-id",
@@ -296,7 +339,7 @@ var CGXDom = (function () {
     // Logged-in app shell (Dec 2026): messages carry data-conversation-role
     // inside [data-virtualized-turn] pair containers; every other attribute
     // family below is gone there.
-    { name: "conversation-role", select: () => document.querySelectorAll("[data-conversation-role]") },
+    { name: "conversation-role", select: () => appShellTurnNodes() },
     // Octane shell (Dec 2026): turns are <li data-message-role> children of
     // the transcript list; every classic attribute below is gone there.
     { name: "message-role", select: () => document.querySelectorAll("[data-message-role]") },
@@ -407,6 +450,104 @@ var CGXDom = (function () {
 
   // A value that identifies a turn across re-mounts, used to key saved
   // collapse state. Falls back to null so the caller can mint its own id.
+  // ---------- Logged-in app shell ----------
+
+  // A Q+A pair container, and the markers for each side's actual content.
+  const APP_SHELL_PAIR_SELECTOR = "[data-turn-key], [data-virtualized-turn]";
+  const APP_SHELL_ANSWER_SELECTOR =
+    "[data-response-body], [data-assistant-markdown-root], [data-assistant-markdown]";
+
+  /**
+   * Resolve a [data-conversation-role] element to the message it refers to.
+   *
+   * The attribute means two different things depending on the shape served:
+   * it is either on the message container itself, or on a visually hidden
+   * <h4> that merely announces it ("You said:" / "ChatGPT said:"). That label
+   * is a 1x1 element with no children, so mistaking it for the message is
+   * silently destructive rather than loudly broken — scrolling to it lands
+   * nowhere, the highlight outlines a 1x1 box nobody can see, and
+   * assistantContent() falls through to `return blockEl`, so folding toggles
+   * a class on an empty label while the answer stays put.
+   */
+  function appShellMessageEl(roleEl) {
+    if (!roleEl || roleEl.nodeType !== 1) return roleEl || null;
+    const role = normalizeRole(roleEl.getAttribute?.("data-conversation-role"));
+    if (!role) return roleEl;
+    const body = role === ROLE_ASSISTANT ? APP_SHELL_ANSWER_SELECTOR : USER_BUBBLE_SELECTOR;
+
+    // Already the container: the message is inside it.
+    if (roleEl.querySelector?.(body)) return roleEl;
+
+    const stop = roleEl.closest?.(APP_SHELL_PAIR_SELECTOR) || null;
+
+    // A prompt sits in the label's next sibling. Take that sibling and not
+    // the group around it: the group wrapping label + prompt is laid out as
+    // display:contents, so it has no box to scroll to or draw an outline on.
+    if (role !== ROLE_ASSISTANT) {
+      for (let sib = roleEl.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        if (sib.matches?.(body) || sib.querySelector?.(body)) return sib;
+      }
+    }
+
+    // An answer body is a sibling too, but here we want the wrapper holding
+    // both it and the label, for two reasons: collapsing should hide the
+    // whole answer, and injectToggleForAssistant stores its toggle row inside
+    // this element and looks it up there on the next scan. A wrap placed
+    // beside the body instead would never be found again, so every scan would
+    // add another one.
+    for (let el = roleEl.parentElement; el; el = el.parentElement) {
+      if (el.querySelector?.(body)) return el;
+      if (el === stop) break;
+    }
+    return roleEl;
+  }
+
+  function appShellTurnNodes() {
+    const out = [];
+    const seen = new Set();
+    for (const roleEl of document.querySelectorAll("[data-conversation-role]")) {
+      const el = appShellMessageEl(roleEl);
+      if (!el || seen.has(el)) continue;
+      seen.add(el);
+      out.push(el);
+    }
+    return out;
+  }
+
+  /**
+   * Resolve a stableKey back to the element it names. Callers hold ids, not
+   * nodes, because ChatGPT unmounts turns that scroll out of the window; this
+   * is the one place that knows a key may name a label's message rather than
+   * the labelled element itself.
+   */
+  function messageElementForKey(turnKey, role) {
+    if (!turnKey) return null;
+    // Compared rather than interpolated into a selector: the key is opaque,
+    // and an attribute selector would need escaping to stay well-formed.
+    let pair = null;
+    for (const candidate of document.querySelectorAll("[data-turn-key]")) {
+      if (candidate.getAttribute("data-turn-key") === turnKey) {
+        pair = candidate;
+        break;
+      }
+    }
+    if (!pair) return null;
+
+    const wanted = normalizeRole(role) || ROLE_USER;
+    for (const label of pair.querySelectorAll("[data-conversation-role]")) {
+      if (normalizeRole(label.getAttribute("data-conversation-role")) !== wanted) continue;
+      const el = appShellMessageEl(label);
+      if (el) return el;
+    }
+
+    // No role marker in this pair — fall back to the content itself.
+    if (wanted === ROLE_ASSISTANT) {
+      const answer = pair.querySelector(APP_SHELL_ANSWER_SELECTOR);
+      return answer?.parentElement || answer || null;
+    }
+    return pair.querySelector("[data-accepted-prompt-id]") || pair;
+  }
+
   function stableKey(el) {
     if (!el) return null;
     // App shell: a Q+A pair shares one data-turn-key (the prompt's message
@@ -414,14 +555,12 @@ var CGXDom = (function () {
     // so DOM and API entries merge. The assistant message has no id of its
     // own in this shell, so its key is the pair key scoped with ":a"; the
     // pair would otherwise stamp both messages with the same identity.
-    const roleEl = el.hasAttribute?.("data-conversation-role") ? el : el.closest?.("[data-conversation-role]");
-    if (roleEl) {
-      const turnKey = roleEl.closest?.("[data-turn-key]")?.getAttribute?.("data-turn-key");
-      if (turnKey) {
-        return normalizeRole(roleEl.getAttribute("data-conversation-role")) === ROLE_ASSISTANT
-          ? `${turnKey}:a`
-          : turnKey;
-      }
+    const turnKey = el.closest?.("[data-turn-key]")?.getAttribute?.("data-turn-key");
+    if (turnKey) {
+      // The role attribute may be on a label outside this element rather than
+      // on it, so ask inferRole rather than reading the attribute directly.
+      const role = normalizeRole(el.getAttribute?.("data-conversation-role")) || inferRole(el);
+      return role === ROLE_ASSISTANT ? `${turnKey}:a` : turnKey;
     }
     // Octane shell: the turn <li> carries the message id as its element id.
     if (el.hasAttribute?.("data-message-role") && el.id) return el.id;
@@ -522,9 +661,12 @@ var CGXDom = (function () {
     isChatRoute,
     isComposer,
     looksLikeMessage,
+    messageElementForKey,
+    FOLDABLE_ANSWER_SELECTORS,
     resetStrategy,
     scanTurns,
     stableKey,
+    turnBlock,
     turnNumber
   };
 })();

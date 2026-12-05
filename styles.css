@@ -346,7 +346,17 @@ body[class*="dark"] {
   border-radius: 10px;
 }
 
-/* Collapse assistant message content (container-level, safer) */
+/* Collapse assistant message content (container-level, safer).
+   The [data-cgx-fold-default] variants matter for "Collapse all": a turn that
+   ChatGPT mounts while you scroll would otherwise paint at full height and
+   only fold once the debounced scan reached it, which showed the whole answer
+   for a moment before it snapped shut. Keying the fold off an attribute on
+   <html> and ChatGPT's own answer-body markers means the first paint is
+   already folded; JS marks the exceptions with .cgx-expanded. Kept in step
+   with CGXDom.FOLDABLE_ANSWER_SELECTORS by tools/test-dom-adapter.js. */
+html[data-cgx-fold-default] [data-response-body]:not(.cgx-expanded),
+html[data-cgx-fold-default] [data-assistant-markdown-root]:not(.cgx-expanded),
+html[data-cgx-fold-default] [data-assistant-markdown]:not(.cgx-expanded),
 .cgx-collapsed {
   max-height: 100px !important;
   overflow: hidden !important;

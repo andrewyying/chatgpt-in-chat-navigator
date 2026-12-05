@@ -82,8 +82,17 @@ function boot() {
   const state = { mountedFrom: -1, scrollWrites: 0 };
   let scrollTop = 0;
 
-  const isMounted = (i) => i >= state.mountedFrom && i < state.mountedFrom + WINDOW;
-  const heightOf = (i) => (isMounted(i) ? ROW_PX : PLACEHOLDER_PX);
+  // ChatGPT pins the opening and closing turns of a thread in the DOM
+  // permanently, as scroll anchors, laid out at zero height when they are not
+  // actually on screen. So what is mounted is not one window but a window
+  // *plus* those anchors — {0, 1, 18, 19} is a real reading from a 20-prompt
+  // thread parked at the top. Anything that reduces the mounted set to its
+  // min and max therefore believes the whole conversation is on screen.
+  const PINNED = 2;
+  const inWindow = (i) => i >= state.mountedFrom && i < state.mountedFrom + WINDOW;
+  const isAnchor = (i) => i < PINNED || i >= totalTurns - PINNED;
+  const isMounted = (i) => inWindow(i) || isAnchor(i);
+  const heightOf = (i) => (inWindow(i) ? ROW_PX : isAnchor(i) ? 0 : PLACEHOLDER_PX);
   function offsetOf(index) {
     let y = 0;
     for (let i = 0; i < index; i++) y += heightOf(i);
@@ -103,8 +112,12 @@ function boot() {
     const first = Math.max(0, Math.min(totalTurns - WINDOW, indexAtOffset(scrollTop) - 1));
     if (first === state.mountedFrom) return;
     state.mountedFrom = first;
+    const rendered = new Set();
+    for (let i = 0; i < PINNED; i++) rendered.add(i);
+    for (let i = first; i < first + WINDOW; i++) rendered.add(i);
+    for (let i = totalTurns - PINNED; i < totalTurns; i++) rendered.add(i);
     let html = "";
-    for (let i = first; i < first + WINDOW; i++) html += turnHtml(i);
+    for (const i of [...rendered].sort((a, b) => a - b)) html += turnHtml(i);
     host.innerHTML = html;
   }
 
@@ -133,10 +146,16 @@ function boot() {
     const height = index == null ? 0 : heightOf(index);
     return { top, bottom: top + height, left: 0, right: 300, width: 300, height, x: 0, y: top };
   };
-  window.HTMLElement.prototype.scrollIntoView = function () {
+  window.HTMLElement.prototype.scrollIntoView = function (options) {
     const index = turnIndexOf(this);
     if (index == null) return;
-    scroller.scrollTop = offsetOf(index);
+    // Honour `block` as a real browser does: "start" aligns the element's top
+    // with the viewport top, "end" aligns its bottom with the viewport bottom.
+    // The difference matters to anything walking a virtualised list, because
+    // "end" against the direction of travel reaches a viewport further.
+    const block = (options && options.block) || "start";
+    scroller.scrollTop =
+      block === "end" ? offsetOf(index) + heightOf(index) - VIEWPORT_PX : offsetOf(index);
   };
 
   // The anonymous case: every backend call fails, DOM is all we have.

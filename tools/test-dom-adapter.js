@@ -9,6 +9,8 @@
  * When ChatGPT changes its HTML for real, add the new shape here as a fixture
  * first — that reproduces the breakage without needing a browser.
  */
+const fs = require("fs");
+const path = require("path");
 const { JSDOM } = require("jsdom");
 
 let failures = 0;
@@ -406,7 +408,7 @@ const COMPOSER = `
   check("edit mode: turn is not mistaken for the composer", !CGXDom.isComposer(editing));
 }
 
-// --- Fixture L: logged-in "app shell" markup, captured live Dec 2026 -------
+// --- Fixture L: logged-in "app shell", role attribute on the container ----
 // A third shell, served to logged-in users: no data-message-role, no
 // data-message-author-role, no data-message-id, no .markdown. Turns mount
 // as Q+A *pairs* under [data-virtualized-turn] containers keyed by
@@ -458,6 +460,114 @@ const APP_SHELL_PAIR = (key, q, a, rid) => `
   );
   check("L: turn node is message-like", CGXDom.looksLikeMessage(scan.user[0]));
   check("L: composer is not a turn", !scan.turns.some((t) => CGXDom.isComposer(t.el)));
+}
+
+// --- Fixture M: the same shell, role attribute on a hidden label ----------
+// What a live signed-in session actually serves. [data-conversation-role] is
+// not on the message: it is on a visually hidden <h4> that announces it
+// ("You said:" / "ChatGPT said:"), with a 1x1 box and no children. The prompt
+// is the label's next sibling; the answer body is a sibling too, wrapped with
+// the label in [data-final-response]. Taking the label for the message fails
+// silently — a 1x1 scroll target, an invisible highlight, and a fold that
+// toggles a class on an empty element — so these pin the resolution down.
+const APP_SHELL_LABELLED = (key, q, a, rid) => `
+  <div data-virtualized-turn data-turn-key="${key}">
+   <div data-content-search-turn-key="${key}">
+    <div><div data-talvt-turn-state="complete"><div data-spacing="activity">
+     <div>
+      <h4 data-conversation-role="user" class="sr-only">You said:</h4>
+      <div data-chatgpt-search-unit-key="${key}:0:user" data-accepted-prompt-id="${key}">
+       <div><div><div data-user-message-bubble="true"><div class="whitespace-pre-wrap">${q}</div></div></div></div>
+      </div>
+     </div>
+     <div>
+      <div></div>
+      <div data-final-response data-chatgpt-assistant-response data-content-search-unit-key="${key}:1">
+       <h4 data-conversation-role="assistant" class="sr-only">ChatGPT said:</h4>
+       <div data-response-body="${rid}">
+        <div><div data-markdown-text-style="assistant-message"><p>${a}</p></div></div>
+       </div>
+      </div>
+     </div>
+    </div></div></div>
+   </div>
+  </div>`;
+
+{
+  mount(`
+    <div class="thread-scroll-container">
+      <div class="flex flex-col">
+        ${APP_SHELL_LABELLED("prompt-1", "What is a pointer in C++?", "A pointer stores an address.", "resp-1")}
+        ${APP_SHELL_LABELLED("prompt-2", "What is a reference?", "A reference is an alias.", "resp-2")}
+      </div>
+    </div>
+    <div data-composer-input><div contenteditable="true" data-placeholder="Ask ChatGPT"></div></div>
+  `);
+
+  const scan = CGXDom.scanTurns();
+  eq("M: strategy is conversation-role", scan.strategy, "conversation-role");
+  eq("M: two user turns", scan.user.length, 2);
+  eq("M: two assistant turns", scan.assistant.length, 2);
+
+  check(
+    "M: the hidden label is never taken for a turn",
+    !scan.turns.some((t) => t.el.tagName === "H4"),
+    scan.turns.map((t) => t.el.tagName).join(",")
+  );
+  check(
+    "M: the user turn is the prompt container",
+    scan.user[0].hasAttribute("data-accepted-prompt-id") &&
+      scan.user[0].textContent.includes("What is a pointer in C++?")
+  );
+  check(
+    "M: the assistant turn wraps the answer body",
+    scan.assistant[0].hasAttribute("data-final-response") &&
+      !!scan.assistant[0].querySelector("[data-response-body]")
+  );
+
+  eq("M: stable key is the turn key", CGXDom.stableKey(scan.user[0]), "prompt-1");
+  eq("M: assistant key is pair-scoped", CGXDom.stableKey(scan.assistant[0]), "prompt-1:a");
+  check(
+    "M: collapse target is the response body",
+    CGXDom.assistantContent(scan.assistant[0])?.hasAttribute("data-response-body")
+  );
+
+  // Round-trip: the ids the sidebar stores must find their way back.
+  eq("M: a user key resolves to its turn", CGXDom.messageElementForKey("prompt-2", "user"), scan.user[1]);
+  eq(
+    "M: an assistant key resolves to its turn",
+    CGXDom.messageElementForKey("prompt-2", "assistant"),
+    scan.assistant[1]
+  );
+  eq("M: an unknown key resolves to nothing", CGXDom.messageElementForKey("nope", "user"), null);
+  check("M: composer is not a turn", !scan.turns.some((t) => CGXDom.isComposer(t.el)));
+}
+
+// --- styles.css folds the same things the adapter calls foldable ----------
+// The pre-paint fold has to be expressed in CSS, so the answer-body markers
+// exist in two places. If they drift, "Collapse all" silently stops folding
+// newly mounted answers in whichever shell was dropped — and the symptom is a
+// flash of the full answer, which no DOM assertion would catch.
+{
+  const css = fs.readFileSync(path.join(__dirname, "..", "styles.css"), "utf8");
+  const inCss = Array.from(css.matchAll(/html\[data-cgx-fold-default\]\s*(\[[^\]]+\])/g)).map((m) => m[1]);
+  const declared = CGXDom.FOLDABLE_ANSWER_SELECTORS;
+  eq("styles.css folds exactly as many markers as the adapter declares", inCss.length, declared.length);
+  check(
+    "and the same ones",
+    declared.every((sel) => inCss.includes(sel)),
+    `adapter=${JSON.stringify(declared)} css=${JSON.stringify(inCss)}`
+  );
+  check(
+    "every foldable marker is also in the content cascade",
+    declared.every((sel) => {
+      const el = document.createElement("div");
+      el.setAttribute(sel.slice(1, -1), "x");
+      const host = document.createElement("div");
+      host.appendChild(el);
+      return CGXDom.assistantContent(host) === el;
+    })
+  );
 }
 
 // --- Route detection -------------------------------------------------------

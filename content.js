@@ -94,6 +94,18 @@
     return String(value).replace(/"/g, '\\"');
   }
 
+  // Stamps the running version on <html>. Content scripts are invisible from
+  // the page, so without this there is no way to tell whether a browser is
+  // running the build you just changed or a stale one still in memory.
+  function stampBuildVersion() {
+    try {
+      const version = chrome?.runtime?.getManifest?.().version;
+      if (version) document.documentElement.setAttribute(`data-${EXT_NS}-version`, version);
+    } catch {
+      /* no runtime (tests, or a torn-down extension context) */
+    }
+  }
+
   function applyThemeFromDom() {
     const theme = CGXDom.detectTheme();
     if (theme) document.documentElement.setAttribute("data-cgx-theme", theme);
@@ -347,6 +359,15 @@
 
   let stateCache = normalizeState(null);
 
+  // Mirrors stateCache.defaultCollapsed onto <html>, where styles.css can see
+  // it. This is what folds a freshly mounted answer before it is painted,
+  // rather than after the next scan catches up with it.
+  function syncFoldDefaultAttribute() {
+    const attr = `data-${EXT_NS}-fold-default`;
+    if (stateCache.defaultCollapsed) document.documentElement.setAttribute(attr, "1");
+    else document.documentElement.removeAttribute(attr);
+  }
+
   function isCollapsed(messageId, el) {
     const overrides = stateCache.overrides;
     if (overrides && Object.prototype.hasOwnProperty.call(overrides, messageId)) return !!overrides[messageId];
@@ -412,6 +433,8 @@
     const apply = () => {
       const collapsed = isCollapsed(messageId, blockEl);
       content.classList.toggle("cgx-collapsed", collapsed);
+      // Explicit opt-out of the fold-everything default above.
+      content.classList.toggle("cgx-expanded", !collapsed);
       setToggleIcon(btn, collapsed);
     };
 
@@ -430,6 +453,7 @@
         const next = !isCollapsed(targetId, targetEl);
         setCollapsed(targetId, next, targetEl);
         targetContent.classList.toggle("cgx-collapsed", next);
+        targetContent.classList.toggle("cgx-expanded", !next);
         setToggleIcon(btn, next);
       });
     }
@@ -447,6 +471,7 @@
     stateCache.defaultCollapsed = !!value;
     stateCache.overrides = {};
     stateCache.defaultCollapsedUpTo = value ? highestKnownTurn(scan) : null;
+    syncFoldDefaultAttribute();
 
     pauseObserver();
     try {
@@ -472,7 +497,6 @@
   let currentIndex = []; // ordered snapshot of indexById, used for rendering
   let lastRenderedFilter = "";
   let lastUserSignature = "";
-  let lastAssistantSignature = "";
   let lastScanTurns = [];
   let forceFullScan = true;
   let searchRenderTimer = null;
@@ -486,7 +510,6 @@
     discoverySeq = 0;
     setCurrentIndex([]);
     lastUserSignature = "";
-    lastAssistantSignature = "";
     lastScanTurns = [];
     forceFullScan = true;
     apiOrder = null;
@@ -517,30 +540,16 @@
     }, SEARCH_INPUT_DEBOUNCE_MS);
   }
 
-  // The answer that belongs to a prompt is the next assistant turn after it.
-  // Uses the ordered turn list from the last scan so it costs nothing extra.
-  function findNextAssistantForUser(userEl, turns, allowRescan = true) {
-    if (!userEl) return null;
-    const list = turns || lastScanTurns;
-    const idx = list.findIndex((t) => t.el === userEl);
-    if (idx < 0) {
-      if (!allowRescan) return null;
-      lastScanTurns = CGXDom.scanTurns().turns;
-      return findNextAssistantForUser(userEl, lastScanTurns, false);
-    }
-    for (let i = idx + 1; i < list.length; i++) {
-      if (list[i].role === CGXDom.ROLE_ASSISTANT) return list[i].el;
-      // Hit the next question before finding an answer — nothing to expand.
-      if (list[i].role === CGXDom.ROLE_USER) return null;
-    }
-    return null;
-  }
-
   // ---------- Jumping to a prompt ----------
   // The sidebar lists every prompt, but ChatGPT only mounts a window of them,
   // so the one being clicked often has no element yet. Look for it, then fall
   // back to scrolling the thread until ChatGPT renders it.
-  const HUNT_ATTEMPTS = 10;
+  const HUNT_ATTEMPTS = 60;
+  // Consecutive passes the mounted span may fail to change before we call it
+  // the end of the thread. It has to outlast the shell fetching history,
+  // measured live at around half a second; the hunt used to give up after one
+  // wait, which is why a far click did nothing at all.
+  const HUNT_STALL_PASSES = 8;
   const HUNT_MOUNT_TIMEOUT_MS = 300;
   const SETTLE_PASSES = 6;
   const SETTLE_PAUSE_MS = 90;
@@ -563,6 +572,120 @@
     }
   }
 
+  function messageElement(messageId) {
+    if (!messageId) return null;
+    const safe = safeAttrSelector(messageId);
+    // Queried separately, not as one comma selector: the container wraps the
+    // message, so a combined query would return the container by document
+    // order. Callers need the message itself when it exists — it is what the
+    // turn scan yields, and what expanding the answer below it keys off.
+    return (
+      // Octane shell: the turn element itself carries the message id as its
+      // element id, tagged with data-message-role.
+      document.querySelector(`[data-message-role][id="${safe}"]`) ||
+      document.querySelector(`[data-message-id="${safe}"]`) ||
+      // App shell: messages are keyed by the pair's data-turn-key; the
+      // assistant's key carries the ":a" scope stableKey gave it. The adapter
+      // owns turning that back into an element, because the role attribute
+      // may sit on a label beside the message rather than on the message.
+      (messageId.endsWith(":a")
+        ? CGXDom.messageElementForKey(messageId.slice(0, -2), CGXDom.ROLE_ASSISTANT)
+        : CGXDom.messageElementForKey(messageId, CGXDom.ROLE_USER)) ||
+      // Placeholder that survives when the message itself is unmounted; still
+      // worth scrolling to.
+      document.querySelector(`[data-turn-id-container="${safe}"]`)
+    );
+  }
+
+  // Everything mounted that we can place in the conversation, as
+  // {position, el}. Positions come from the conversation API when it
+  // answered, and from the sidebar index itself when it did not.
+  function mountedPositions() {
+    const fromIndex = new Map();
+    if (!apiOrder) {
+      for (let i = 0; i < currentIndex.length; i++) {
+        const key = currentIndex[i].messageId;
+        if (key) fromIndex.set(key, i);
+      }
+    }
+    const out = [];
+    for (const el of CGXDom.scanTurns().user) {
+      const key = CGXDom.stableKey(el);
+      if (!key) continue;
+      const position = apiOrder ? apiOrder.get(key) : fromIndex.get(key);
+      if (position == null) continue;
+      out.push({ position, el });
+    }
+    return out;
+  }
+
+  /**
+   * The stretch of the conversation the shell has on screen, as the first and
+   * last positions and the turn element at each end.
+   *
+   * Only turns with a real height count. This shell pins the first and last
+   * turns of a thread in the DOM permanently, as scroll anchors laid out at
+   * zero height — on a 20-prompt thread the mounted set reads {0, 1, 18, 19}
+   * while you sit at the top. Counting those, the span covers the whole
+   * conversation, every target looks like it is already on screen, and the
+   * hunt concludes there is nowhere to scroll.
+   */
+  function mountedSpan() {
+    let lo = null;
+    let hi = null;
+    let loEl = null;
+    let hiEl = null;
+    for (const item of mountedPositions()) {
+      if (item.el.getBoundingClientRect().height <= 0) continue;
+      if (lo == null || item.position < lo) {
+        lo = item.position;
+        loEl = item.el;
+      }
+      if (hi == null || item.position > hi) {
+        hi = item.position;
+        hiEl = item.el;
+      }
+    }
+    return lo == null ? null : { lo, hi, loEl, hiEl };
+  }
+
+  function targetPosition(entry) {
+    if (apiOrder && entry.apiIndex != null) return entry.apiIndex;
+    const i = currentIndex.indexOf(entry);
+    return i < 0 ? null : i;
+  }
+
+  /**
+   * One coarse guess at where in the thread an entry lies.
+   *
+   * Measured against the sidebar list rather than the API's message numbering,
+   * because the guess is "how far down the list of prompts is this one" and
+   * the list is what the reader clicked. The two differ: API positions count
+   * answers too, and count extra ones for a turn that produced several
+   * messages, so the same prompt sits at a different fraction in each.
+   *
+   * Only ever a seed for the walk, and only on a pass where the walk knows
+   * nothing yet. Treating a fraction of scrollHeight as a *destination* is
+   * what made jumping unpredictable, and this does not: the fraction assumes
+   * every turn is the same height, and measured on one thread they run from
+   * 796 to 2121px, so it is wrong — but wrong by a turn or two rather than by
+   * the length of the conversation, and the walk closes that from there.
+   *
+   * It is worth a great deal. On an 18-prompt thread with answers expanded,
+   * jumping to the last prompt: 16 passes and 6.7s walking from the top, 1
+   * pass and 0.14s seeded. On a thread of image-heavy turns, worst case over
+   * nine jumps went 3.0s to 1.7s.
+   */
+  function seekNear(scroller, entry) {
+    const listed = currentIndex.indexOf(entry);
+    const last = currentIndex.length - 1;
+    if (listed < 0 || last <= 0) return false;
+    const reach = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (reach <= 0) return false;
+    scroller.scrollTop = Math.round((listed / last) * reach);
+    return true;
+  }
+
   function findScroller() {
     const anchor =
       document.querySelector("[data-message-id]") ||
@@ -580,102 +703,112 @@
     return document.scrollingElement || document.documentElement;
   }
 
-  function messageElement(messageId) {
-    if (!messageId) return null;
-    const safe = safeAttrSelector(messageId);
-    // Queried separately, not as one comma selector: the container wraps the
-    // message, so a combined query would return the container by document
-    // order. Callers need the message itself when it exists — it is what the
-    // turn scan yields, and what expanding the answer below it keys off.
-    return (
-      // Octane shell: the turn element itself carries the message id as its
-      // element id, tagged with data-message-role.
-      document.querySelector(`[data-message-role][id="${safe}"]`) ||
-      document.querySelector(`[data-message-id="${safe}"]`) ||
-      // App shell: messages are keyed by the pair's data-turn-key; the
-      // assistant's key carries the ":a" scope stableKey gave it.
-      (messageId.endsWith(":a")
-        ? document.querySelector(
-            `[data-turn-key="${safeAttrSelector(messageId.slice(0, -2))}"] [data-conversation-role="assistant"]`
-          )
-        : document.querySelector(`[data-turn-key="${safe}"] [data-conversation-role="user"]`) ||
-          document.querySelector(`[data-turn-key="${safe}"]`)) ||
-      // Placeholder that survives when the message itself is unmounted; still
-      // worth scrolling to.
-      document.querySelector(`[data-turn-id-container="${safe}"]`)
-    );
-  }
-
-  // Which slice of the conversation is mounted, expressed in API positions.
-  function mountedApiRange() {
-    if (!apiOrder) return null;
-    let min = Infinity;
-    let max = -Infinity;
-    for (const el of document.querySelectorAll("[data-message-id], [data-message-role], [data-conversation-role]")) {
-      const pos = apiOrder.get(
-        el.getAttribute("data-message-id") || el.id || el.closest?.("[data-turn-key]")?.getAttribute("data-turn-key")
-      );
-      if (pos == null) continue;
-      if (pos < min) min = pos;
-      if (pos > max) max = pos;
+  // Scroller coordinates: 0 for the document, whose element rects already
+  // count from the viewport, and the scroller's own offset otherwise.
+  function scrollerOrigin(scroller) {
+    if (
+      scroller === document.scrollingElement ||
+      scroller === document.documentElement ||
+      scroller === document.body
+    ) {
+      return 0;
     }
-    return min === Infinity ? null : { min, max };
+    return scroller.getBoundingClientRect?.().top || 0;
   }
 
-  // Which slice of the sidebar index is mounted, expressed as positions in
-  // currentIndex. The DOM-only counterpart to mountedApiRange: when the API
-  // is unavailable (anonymous chats, a failed fetch) the hunt still needs to
-  // know whether the target sits above or below the mounted window, and the
-  // index entries that still hold a live element are exactly that window.
-  function mountedIndexRange() {
-    let min = Infinity;
-    let max = -Infinity;
-    for (let i = 0; i < currentIndex.length; i++) {
-      if (!currentIndex[i].el?.isConnected) continue;
-      if (i < min) min = i;
-      if (i > max) max = i;
-    }
-    return min === Infinity ? null : { min, max };
+  /**
+   * Scroll clear of `edge`, by at least a screen, in the given direction.
+   *
+   * Monotonic by construction: of the two candidates — the far side of the
+   * turn, and a screenful on from here — it takes whichever lies further
+   * along. See huntForMessage for why the first alone deadlocks.
+   */
+  function stepPast(scroller, edge, up) {
+    const viewport = scroller.clientHeight || window.innerHeight || 600;
+    const origin = scrollerOrigin(scroller);
+    const rect = edge.getBoundingClientRect();
+    const from = scroller.scrollTop;
+    const nudge = Math.round(viewport * 0.9);
+    const clear = up ? from + rect.top - origin : from + rect.bottom - origin - viewport;
+    scroller.scrollTop = up ? Math.min(from - nudge, clear) : Math.max(from + nudge, clear);
   }
 
-  // Bisect on scroll position until the wanted turn mounts. Each pass compares
-  // the target against the range currently on screen, so it converges in a few
-  // steps instead of crawling the thread. Positions come from the conversation
-  // API when it answered, and from the sidebar index itself when it didn't —
-  // without that second source the hunt used to give up after a single guess,
-  // which is what "clicking does nothing" looked like in long anonymous chats.
+  /**
+   * Scroll until the wanted turn mounts.
+   *
+   * Walks *turns*, not absolute positions: each pass clears the turn at the
+   * near end of the mounted span, which is the shell's own cue to mount what
+   * lies beyond it. Absolute offsets are not a coordinate space that holds
+   * still here — the shell reserves no space for history it has not loaded,
+   * so scrollHeight describes the loaded slice and nothing more, 2954px for
+   * eighteen prompts, measured live, swinging to 13616px on a longer thread.
+   * Planning a position in that space lands somewhere arbitrary, which is
+   * what made jumping take an unpredictable number of clicks.
+   *
+   * Every step is monotonic — at least a screen further on, and never back.
+   * That matters more than it sounds. Aligning a turn to the viewport is an
+   * *absolute* move, so on a thread of tall turns it snaps backwards: traced
+   * live on an answer carrying ten images, a pass went 8460 → 9131 on the
+   * alignment and 9131 → 8461 on the nudge, a net gain of one pixel, and
+   * consecutive passes came out byte-identical. The hunt sat there until it
+   * gave up. Taking whichever of the two lands further along removes the
+   * deadlock, and the floor guarantees progress whatever the turn heights.
+   *
+   * The aim is the far side of the whole turn, not of the prompt inside it.
+   * On the lazy shell the outermost mounted turn ends where the loaded slice
+   * ends, so that one step reaches the boundary where fetching happens; on a
+   * shell that reserves placeholder space it is a bounded step just past the
+   * mounted window, which is what keeps this from bouncing between the two
+   * ends of a thread without ever landing in the middle.
+   *
+   * Termination is a stall count, not a failed scroll. scrollTop refusing to
+   * move means "this is as far as the loaded slice goes", and resting there
+   * is precisely what makes the shell fetch more — measured at roughly half a
+   * second, during which the span does not budge. Reading that as the end of
+   * the thread is what made a far click do nothing.
+   */
   async function huntForMessage(entry) {
     if (!entry.messageId) return null;
-    const scroller = findScroller();
-    if (scroller.scrollHeight - scroller.clientHeight <= 0) return null;
+    const position = targetPosition(entry);
+    if (position == null) return null;
 
-    const useApi = !!(apiOrder && entry.apiIndex != null);
-    const total = useApi ? apiOrder.size : currentIndex.length || 1;
-    const position = useApi ? entry.apiIndex : Math.max(0, currentIndex.indexOf(entry));
-    let lo = 0;
-    let hi = 1;
-    let guess = Math.min(1, Math.max(0, position / Math.max(1, total - 1)));
-    // Last resort when neither source can say where the target is relative
-    // to the mounted window: sweep the thread in a few large steps.
-    const sweep = [guess, 0.15, 0.85, 0.35, 0.65, 0.5, 0, 1];
-    let sweepIdx = 0;
+    const scroller = findScroller();
+    if (!scroller) return null;
+    let stalled = 0;
+    let seeded = false;
+    let previousSpan = "";
 
     for (let attempt = 0; attempt < HUNT_ATTEMPTS; attempt++) {
-      scroller.scrollTop = (scroller.scrollHeight - scroller.clientHeight) * guess;
-      const found = await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS);
+      const found = messageElement(entry.messageId);
       if (found) return found;
 
-      const range = useApi ? mountedApiRange() : mountedIndexRange();
-      if (!range) {
-        sweepIdx++;
-        if (sweepIdx >= sweep.length) break;
-        guess = sweep[sweepIdx];
-        continue;
+      const span = mountedSpan();
+      if (!span) break;
+
+      // Inside the mounted span yet absent from the DOM: scrolling further in
+      // either direction cannot produce it.
+      if (position >= span.lo && position <= span.hi) break;
+
+      const up = position < span.lo;
+      // Far away and nothing known yet: guess once, then walk. Close by, walk
+      // from the start — the walk would arrive in a pass or two anyway, and a
+      // guess could only throw it off.
+      const distance = up ? span.lo - position : position - span.hi;
+      if (!seeded && distance > 2 && seekNear(scroller, entry)) {
+        seeded = true;
+      } else {
+        const edge = CGXDom.turnBlock(up ? span.loEl : span.hiEl);
+        if (!edge) break;
+        stepPast(scroller, edge, up);
       }
-      if (position < range.min) hi = guess;
-      else if (position > range.max) lo = guess;
-      else break; // in range but absent — scrolling more won't help
-      guess = (lo + hi) / 2;
+
+      const spanKey = `${span.lo}:${span.hi}`;
+      stalled = spanKey === previousSpan ? stalled + 1 : 0;
+      if (stalled >= HUNT_STALL_PASSES) break;
+      previousSpan = spanKey;
+
+      const landed = await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS);
+      if (landed) return landed;
     }
     return messageElement(entry.messageId);
   }
@@ -692,6 +825,7 @@
    */
   async function settleOnElement(entry, initial) {
     let el = initial;
+    const scroller = findScroller();
     for (let pass = 0; pass < SETTLE_PASSES; pass++) {
       if (!el?.isConnected) {
         el = entry.messageId ? await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS) : null;
@@ -702,6 +836,14 @@
       const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
       const restingNearTop = rect.top >= 0 && rect.top <= Math.max(120, viewportHeight * 0.5);
       if (restingNearTop) return el;
+
+      // The last turns of a thread cannot be brought to the top — there is
+      // not a screenful below them to scroll up, exactly as the final line of
+      // a document cannot be. Once the scroller is at its limit and the turn
+      // is on screen, this is as settled as it gets; pressing on just spins.
+      const atLimit =
+        scroller && scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 2;
+      if (atLimit && rect.top >= 0 && rect.bottom <= viewportHeight) return el;
 
       // "auto", never "smooth" — an instant scroll cannot be interrupted by
       // the relayout it triggers.
@@ -719,19 +861,6 @@
     setTimeout(() => el?.classList?.remove("cgx-highlight"), 1300);
   }
 
-  function expandAnswerFor(userEl) {
-    const next = findNextAssistantForUser(userEl);
-    if (!next) return;
-    const nextId = next.getAttribute?.(`data-${EXT_NS}-id`);
-    if (!nextId || !isCollapsed(nextId, next)) return;
-    setCollapsed(nextId, false, next);
-    const content = CGXDom.assistantContent(next);
-    content?.classList?.remove("cgx-collapsed");
-    const toggleBtn = next.querySelector?.(`.${EXT_NS}-toggle`);
-    if (!toggleBtn) return;
-    setToggleIcon(toggleBtn, false);
-  }
-
   let revealInFlight = false;
   async function revealEntry(entry) {
     if (!entry || revealInFlight) return;
@@ -743,8 +872,9 @@
       el = (await settleOnElement(entry, el)) || el;
       if (!el.isConnected) return;
       entry.el = el;
+      // Deliberately does not unfold the answer. Jumping to a prompt is
+      // navigation; undoing a fold the reader asked for is not part of it.
       flashElement(el);
-      expandAnswerFor(el);
     } finally {
       revealInFlight = false;
     }
@@ -1084,23 +1214,32 @@
 
   function getNodeSignaturePart(node, idx) {
     if (!node) return `i${idx}`;
-    return (
+    const id =
       node.getAttribute?.("data-message-id") ||
       node.getAttribute?.("data-turn-id") ||
       node.closest?.("[data-turn-key]")?.getAttribute?.("data-turn-key") ||
       node.getAttribute?.(`data-${EXT_NS}-id`) ||
       node.id ||
-      `i${idx}`
-    );
+      `i${idx}`;
+    // An id alone cannot tell a remount from no change. In the app shell the
+    // identity attribute lives on the *pair* container, which survives its
+    // inner subtree being unmounted and rebuilt as you scroll — so the turn
+    // comes back as a brand new element, stripped of everything we injected,
+    // under an unchanged id. The stamp distinguishes them: only a node this
+    // extension has already processed carries one.
+    return node.hasAttribute?.(`data-${EXT_NS}-id`) ? id : `${id}!`;
   }
 
   function buildNodeSignature(nodes) {
     const len = nodes?.length || 0;
     if (!len) return "0";
-    if (len === 1) return `1:${getNodeSignaturePart(nodes[0], 0)}`;
-    if (len === 2) return `2:${getNodeSignaturePart(nodes[0], 0)}|${getNodeSignaturePart(nodes[1], 1)}`;
-    const mid = Math.floor((len - 1) / 2);
-    return `${len}:${getNodeSignaturePart(nodes[0], 0)}|${getNodeSignaturePart(nodes[mid], mid)}|${getNodeSignaturePart(nodes[len - 1], len - 1)}`;
+    // Every node, not a three-point sample of the ends. ChatGPT only mounts a
+    // window of turns, so this stays short — and sampling missed a turn
+    // remounting in the middle of that window, which is exactly what happens
+    // when you scroll back through a long conversation.
+    const parts = new Array(len);
+    for (let i = 0; i < len; i++) parts[i] = getNodeSignaturePart(nodes[i], i);
+    return `${len}:${parts.join("|")}`;
   }
 
   function syncAssistantToggles(assistantNodes) {
@@ -1128,11 +1267,13 @@
       lastScanTurns = scan.turns;
 
       const userSignature = buildNodeSignature(scan.user);
-      const assistantSignature = buildNodeSignature(scan.assistant);
       const userChanged = forceFullScan || userSignature !== lastUserSignature;
-      const assistantChanged = forceFullScan || assistantSignature !== lastAssistantSignature;
 
-      if (assistantChanged) syncAssistantToggles(scan.assistant);
+      // Unconditional: syncAssistantToggles already skips any answer that
+      // still has its control, so the cost is one querySelector per mounted
+      // answer, and gating it on a signature is what let a remounted answer
+      // stay without a fold button.
+      syncAssistantToggles(scan.assistant);
 
       if (userChanged) {
         const changed = mergeUserNodesIntoIndex(scan.user);
@@ -1143,7 +1284,6 @@
       }
 
       lastUserSignature = userSignature;
-      lastAssistantSignature = assistantSignature;
       forceFullScan = false;
     } finally {
       resumeObserver();
@@ -1236,6 +1376,22 @@
     mo.observe(observeTarget, { childList: true, subtree: true });
   }
 
+  // The observer watches a single node, and the app shell can replace that
+  // node mid-conversation. Nothing else would notice: handleRouteChange bails
+  // out while the path is unchanged, and the only other re-attach path runs
+  // from inside the observer callback that was lost with it. Re-arm here and
+  // force one scan, because whatever changed under the old target arrived
+  // unseen. Cheap enough for the route poll: an identity check and, in the
+  // overwhelmingly common case, nothing else.
+  function ensureObserverAttached() {
+    if (!isChatRoute()) return;
+    const target = CGXDom.conversationRoot();
+    if (mo && observeTarget === target && document.contains(observeTarget)) return;
+    startObserver();
+    forceFullScan = true;
+    scheduleScan();
+  }
+
   function stopObserver() {
     if (mo) {
       mo.disconnect();
@@ -1264,6 +1420,8 @@
     const loadedState = await loadState();
     if (epoch !== routeEpoch || !isChatRoute()) return;
     stateCache = loadedState;
+    stampBuildVersion();
+    syncFoldDefaultAttribute();
     await scanAndRender();
     await apiLoad;
   }
@@ -1391,7 +1549,10 @@
     let routePollTimer = null;
     function startRoutePoll() {
       if (routePollTimer) return;
-      routePollTimer = setInterval(() => handleRouteChange(), ROUTE_POLL_MS);
+      routePollTimer = setInterval(() => {
+        handleRouteChange();
+        ensureObserverAttached();
+      }, ROUTE_POLL_MS);
     }
     function stopRoutePoll() {
       if (!routePollTimer) return;

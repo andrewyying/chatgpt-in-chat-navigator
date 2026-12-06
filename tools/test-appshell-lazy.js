@@ -56,6 +56,13 @@ const SCRIPTS = MANIFEST.content_scripts[0].js;
 const PAIR_COUNT = 9;
 const MOUNT_CAP = 3; // turns the shell holds at once
 const VIEWPORT_PX = 690; // the live reading
+// The shell declares scroll-padding-top on the thread scroller: 80px live,
+// clearing its 52px fixed header. That, and not zero, is where the top of the
+// page is, and it is where scrollIntoView({ block: "start" }) lands a turn.
+const GOAL_PX = 80;
+// How far from that the resting place may be before a reader would call it a
+// miss. Four pixels is a rounding error; four hundred is the bug.
+const SETTLE_SLACK_PX = 4;
 
 // Set per shape. `real` is a turn's height once mounted, `est` the space
 // reserved for it before that, `latency` how long mounting takes — longer for
@@ -71,6 +78,37 @@ const answer = (i) => `Answer number ${i + 1}`;
 
 // The shape measured from a live signed-in session: data-conversation-role
 // marks a screen-reader label and the message itself is a sibling.
+/**
+ * The thread container ChatGPT has just retired.
+ *
+ * Changing conversation does not reuse one scroll container; the shell keeps
+ * two and swaps which of them is live, leaving the other in the document,
+ * collapsed to 0x0, still holding a turn from the conversation you came from.
+ * Measured live, going one way left the live container first in document order
+ * and going the other way left it second — and taking the first match sent
+ * every scroll to a dead element. The sidebar stopped responding entirely
+ * after a single switch and stayed that way, which is how it was reported.
+ *
+ * It is first here because that is the case that breaks, and it carries a
+ * [data-conversation-role] turn because that is what a scroller is looked for
+ * around. Nothing defines geometry for it, so it measures zero, as live.
+ */
+function retiredBufferHtml() {
+  return `
+  <div class="thread-scroll-container" id="retired">
+   <div data-virtualized-turn data-turn-key="retired-turn-key">
+    <div>
+     <h4 data-conversation-role="user" class="sr-only">You said:</h4>
+     <div data-accepted-prompt-id="retired-turn-key">
+      <div data-user-message-bubble="true">
+       <div class="whitespace-pre-wrap">A prompt from the conversation just left</div>
+      </div>
+     </div>
+    </div>
+   </div>
+  </div>`;
+}
+
 function pairHtml(i) {
   return `
   <div data-virtualized-turn data-turn-key="${KEYS[i]}">
@@ -121,7 +159,8 @@ function conversationPayload() {
 function boot() {
   const dom = new JSDOM(
     `<!doctype html><html class="dark"><body><main>
-       <div class="thread-scroll-container"><div id="slice"></div></div>
+       ${retiredBufferHtml()}
+       <div class="thread-scroll-container" id="live"><div id="slice"></div></div>
        <div data-composer-input><div contenteditable="true" data-placeholder="Ask ChatGPT"></div></div>
      </main></body></html>`,
     { url: "https://chatgpt.com/c/virtual-app-shell-1", runScripts: "outside-only", pretendToBeVisual: true }
@@ -131,16 +170,26 @@ function boot() {
   Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", { configurable: true, get: () => 50 });
   Object.defineProperty(window.HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 300 });
 
-  const scroller = doc.querySelector(".thread-scroll-container");
+  // Deliberately not querySelector(".thread-scroll-container"): the retired
+  // buffer answers that first, which is the whole point of the fixture below.
+  const scroller = doc.getElementById("live");
   const slice = doc.getElementById("slice");
   scroller.style.overflowY = "auto";
 
   const mounted = new Set();
-  const state = { scrollWrites: 0, remounts: 0, deepest: PAIR_COUNT };
+  // Turns whose real height the shell has taken. Mounting and measuring are
+  // separate events: a turn mounts at its estimated height and is measured a
+  // tick later, so the content it adds lands *after* whoever scrolled to it
+  // has finished. Holding the two apart is the point of this fixture; see
+  // measure() below.
+  const measured = new Set();
+  const state = { scrollWrites: 0, remounts: 0, measures: 0, deepest: PAIR_COUNT };
   let scrollTop = 0;
   let pending = null;
+  let pendingMeasure = null;
+  let settledAt = 0;
 
-  const heightOf = (i) => (mounted.has(i) ? REAL_PX : EST_PX);
+  const heightOf = (i) => (measured.has(i) ? REAL_PX : EST_PX);
   function offsetOf(i) {
     let y = 0;
     for (let k = 0; k < i; k++) y += heightOf(k);
@@ -167,10 +216,21 @@ function boot() {
   }
 
   function remount() {
+    // A jump of any distance makes the shell mount far more than its usual
+    // window at once, at estimated heights — measured live as every turn of an
+    // eight-turn thread appearing together the instant a seek landed, the
+    // thread's height reading 4628px for content that measured 22623px once
+    // those turns were taken. The window then snaps back to three turns
+    // somewhere else entirely, and the turn that had just been found is no
+    // longer mounted. That sequence is what no amount of re-seeking gets past,
+    // and modelling it is the only way a fixture sees it.
+    const jumped = Math.abs(scrollTop - settledAt) > VIEWPORT_PX * 2;
+    const reach = jumped ? VIEWPORT_PX * 3 : VIEWPORT_PX;
+    const cap = jumped ? PAIR_COUNT : MOUNT_CAP;
     const first = indexAtOffset(scrollTop);
-    const last = indexAtOffset(scrollTop + VIEWPORT_PX);
+    const last = indexAtOffset(scrollTop + reach);
     const want = new Set();
-    for (let i = first; i <= last && want.size < MOUNT_CAP; i++) want.add(i);
+    for (let i = first; i <= last && want.size < cap; i++) want.add(i);
     if (!want.size) want.add(first);
     if (want.size === mounted.size && [...want].every((i) => mounted.has(i))) return;
 
@@ -181,10 +241,20 @@ function boot() {
     const before = offsetOf(anchor) - scrollTop;
     mounted.clear();
     for (const i of want) mounted.add(i);
+    // A turn that leaves the window takes its measured height with it, which
+    // is what makes the thread shrink under a jump: scrollHeight read 19013px
+    // at the top of one thread live, 4628px the moment a seek made the shell
+    // remount the middle at estimates, and 22623px once those were measured.
+    // The shrink is the dangerous half — the scroll clamps to a thread that is
+    // briefly far shorter than it really is, so a turn stranded halfway down
+    // the viewport looks like a turn with nothing left to scroll.
+    for (const i of [...measured]) if (!mounted.has(i)) measured.delete(i);
     state.remounts++;
     state.deepest = Math.min(state.deepest, ...want);
     render();
     scrollTop = Math.max(0, Math.min(maxScroll(), offsetOf(anchor) - before));
+    settledAt = scrollTop;
+    scheduleMeasure();
   }
 
   function scheduleRemount() {
@@ -192,6 +262,39 @@ function boot() {
     pending = setTimeout(() => {
       pending = null;
       remount();
+    }, MOUNT_LATENCY_MS);
+  }
+
+  /**
+   * Replace the estimates of mounted turns with their real heights.
+   *
+   * Deliberately without scroll compensation, which is what was measured
+   * live: jumping into the keyboard thread, one correction of +4201px was
+   * absorbed by the browser's scroll anchoring and the next, +916px, was not.
+   * The prompt went from 639px down the viewport to 1554px, below the fold,
+   * *after* the extension had aligned it and stopped looking. A one-shot
+   * alignment cannot survive that; only re-asserting the position until the
+   * heights stop moving can.
+   */
+  function measure() {
+    let grew = false;
+    for (const i of mounted) {
+      if (measured.has(i)) continue;
+      measured.add(i);
+      grew = true;
+    }
+    if (!grew) return;
+    state.measures++;
+    // Taking the heights is also what makes the shell reconsider which turns
+    // belong on screen, so the burst above collapses back to a window.
+    scheduleRemount();
+  }
+
+  function scheduleMeasure() {
+    if (pendingMeasure) return;
+    pendingMeasure = setTimeout(() => {
+      pendingMeasure = null;
+      measure();
     }, MOUNT_LATENCY_MS);
   }
 
@@ -226,9 +329,11 @@ function boot() {
     const i = KEYS.indexOf(pair.getAttribute("data-turn-key"));
     if (i < 0 || !mounted.has(i)) return null;
     const top = offsetOf(i);
-    if (el.closest("[data-response-body]")) return { top: top + PROMPT_BAND, height: REAL_PX - PROMPT_BAND };
-    if (el.closest("[data-accepted-prompt-id]")) return { top, height: PROMPT_BAND };
-    return { top, height: REAL_PX };
+    const height = heightOf(i);
+    const band = Math.min(PROMPT_BAND, height);
+    if (el.closest("[data-response-body]")) return { top: top + band, height: height - band };
+    if (el.closest("[data-accepted-prompt-id]")) return { top, height: band };
+    return { top, height };
   }
 
   window.HTMLElement.prototype.getBoundingClientRect = function () {
@@ -241,7 +346,11 @@ function boot() {
     const g = geomOf(this);
     if (!g) return;
     const block = (options && options.block) || "start";
-    const want = block === "end" ? g.top + g.height - VIEWPORT_PX : g.top;
+    // scroll-padding-top insets the scrollport, so aligning a turn to the
+    // start puts it that far down rather than flush with the edge. Live, a
+    // settled prompt reads 80px from the top of the thread scroller, which is
+    // the padding exactly.
+    const want = block === "end" ? g.top + g.height - VIEWPORT_PX : g.top - GOAL_PX;
     const token = {};
     pendingAlign = token;
     setTimeout(() => {
@@ -283,21 +392,52 @@ function boot() {
   };
 
   // Start at the bottom of the thread, where the shell opens a conversation.
-  for (let i = PAIR_COUNT - MOUNT_CAP; i < PAIR_COUNT; i++) mounted.add(i);
+  // Those turns have been on screen, so they are measured; everything above
+  // is still an estimate, as on a conversation just opened.
+  scroller.style.scrollPaddingTop = `${GOAL_PX}px`;
+  for (let i = PAIR_COUNT - MOUNT_CAP; i < PAIR_COUNT; i++) {
+    mounted.add(i);
+    measured.add(i);
+  }
   render();
   scrollTop = maxScroll();
+
+  const retired = doc.getElementById("retired");
+  retired.style.overflowY = "auto";
 
   const ctx = dom.getInternalVMContext();
   for (const rel of SCRIPTS) {
     vm.runInContext(fs.readFileSync(path.join(ROOT, rel), "utf8"), ctx, { filename: rel });
   }
-  return { window, doc, scroller, state, mounted, evaluate: (e) => vm.runInContext(e, ctx) };
+  return { window, doc, scroller, retired, state, mounted, evaluate: (e) => vm.runInContext(e, ctx) };
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Wait until the thread stops moving under its own weight.
+ *
+ * Nothing is asserted about where a turn landed until the shell has finished
+ * restating heights, because the live complaint was precisely that the answer
+ * changes afterwards: measured at the instant the extension let go, the
+ * prompt was at the top; measured a quarter of a second later it was a
+ * thousand pixels below the fold. The reader sees the second one.
+ */
+async function quiesce(ctx, el) {
+  const { scroller } = ctx;
+  let same = 0;
+  let last = "";
+  for (let i = 0; i < 160 && same < 5; i++) {
+    await wait(50);
+    const r = el?.getBoundingClientRect?.();
+    const now = `${scroller.scrollTop}:${scroller.scrollHeight}:${r && Math.round(r.top)}`;
+    same = now === last ? same + 1 : 0;
+    last = now;
+  }
+}
+
 async function jumpTo(ctx, pair, label) {
-  const { window, doc, state } = ctx;
+  const { window, doc, state, scroller } = ctx;
   const key = KEYS[pair];
   const card = doc.querySelector(`#cgx-list .cgx-item[data-cgx-id="cgx_${key}"]`);
   check(`${label}: the prompt has a card in the sidebar`, !!card);
@@ -323,11 +463,24 @@ async function jumpTo(ctx, pair, label) {
   // Fully on screen is the requirement that always holds — the prompt I
   // clicked has to be readable. Reaching the *top* as well needs a screenful
   // of thread below it, so that is asserted per call rather than here.
+  await quiesce(ctx, highlighted);
   const rect = highlighted?.getBoundingClientRect();
   check(
     `${label}: and comes to rest fully in view`,
     !!rect && rect.top >= 0 && rect.bottom <= VIEWPORT_PX,
     `rect = ${rect && `${Math.round(rect.top)}..${Math.round(rect.bottom)}`} of ${VIEWPORT_PX}`
+  );
+  // Where it has to end up: the shell's own top, which is what the reader
+  // asked for by clicking. Short of it only once the thread has run out of
+  // scroll — the last turns cannot be lifted to the top any more than the
+  // last line of a document can, and the first turn is already as high as it
+  // goes, since there is nothing above it to scroll away.
+  const grounded =
+    scroller.scrollTop >= scroller.scrollHeight - VIEWPORT_PX - 1 || scroller.scrollTop <= 0;
+  check(
+    `${label}: and rests at the top of the thread`,
+    !!rect && (Math.abs(rect.top - GOAL_PX) <= SETTLE_SLACK_PX || (grounded && rect.top >= 0)),
+    `rect.top = ${rect && Math.round(rect.top)}, goal ${GOAL_PX}${grounded ? ", grounded" : ""}`
   );
   return rect;
 }
@@ -353,8 +506,18 @@ async function runShape(label, real, est, latency) {
   );
   check(
     "only a few turns are mounted",
-    doc.querySelectorAll("[data-turn-key]").length <= MOUNT_CAP,
-    `${doc.querySelectorAll("[data-turn-key]").length} mounted`
+    scroller.querySelectorAll("[data-turn-key]").length <= MOUNT_CAP,
+    `${scroller.querySelectorAll("[data-turn-key]").length} mounted`
+  );
+  check(
+    "the retired thread container is still in the document, and first",
+    doc.querySelector(".thread-scroll-container") === ctx.retired,
+    "the fixture is not reproducing the switch"
+  );
+  check(
+    "the leftover prompt is not listed as one of this conversation's",
+    !titles.some((t) => t.includes("conversation just left")),
+    JSON.stringify(titles)
   );
   check(
     "unmounted turns are reserved space with no element",

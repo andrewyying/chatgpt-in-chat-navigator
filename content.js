@@ -545,14 +545,43 @@
   // so the one being clicked often has no element yet. Look for it, then fall
   // back to scrolling the thread until ChatGPT renders it.
   const HUNT_ATTEMPTS = 60;
-  // Consecutive passes the mounted span may fail to change before we call it
-  // the end of the thread. It has to outlast the shell fetching history,
-  // measured live at around half a second; the hunt used to give up after one
-  // wait, which is why a far click did nothing at all.
+  // Consecutive passes the turns either side of the target may fail to change
+  // before we call it the end of the thread. It has to outlast the shell
+  // fetching history, measured live at around half a second; the hunt used to
+  // give up after one wait, which is why a far click did nothing at all.
   const HUNT_STALL_PASSES = 8;
   const HUNT_MOUNT_TIMEOUT_MS = 300;
-  const SETTLE_PASSES = 6;
-  const SETTLE_PAUSE_MS = 90;
+  // Everything one click gets: the hunt, the hold, and any further hunting a
+  // turn torn out from under the hold needs. Generous because it is a ceiling
+  // and not a cost — live, a click that goes smoothly is done inside a
+  // second, and the budget only shows up in the case that used to need a
+  // second click.
+  const REVEAL_DEADLINE_MS = 8000;
+  // How long to keep a turn where it was put. The shell restates the heights
+  // of turns above it as they mount and does not always compensate the scroll
+  // for the difference, so a turn aligned once drifts afterwards — measured
+  // live from 639px down the viewport to 1554px, below the fold, a quarter of
+  // a second after the extension had finished. Everything live settled within
+  // 900ms of the click; this is that with room to spare.
+  const SETTLE_WINDOW_MS = 2500;
+  const SETTLE_POLL_MS = 60;
+  // How long a turn the shell has just unmounted gets to come back on its own
+  // before we go hunting for it again.
+  const SETTLE_REMOUNT_MS = 300;
+  // Slack around the mark. A couple of pixels is subpixel layout; anything a
+  // reader would notice is a miss.
+  const SETTLE_SLACK_PX = 4;
+  // Reading the thread outranks placing a turn in it: the hold lets go at the
+  // first sign of the reader moving the page themselves rather than dragging
+  // them back to where the click pointed. mousedown is in the list for the
+  // scrollbar, which a drag moves without ever sending a wheel event, and for
+  // text selection; the click that starts a reveal has already been and gone
+  // by the time the hold is listening, so it cannot cancel itself.
+  const READER_EVENTS = ["wheel", "touchstart", "keydown", "mousedown"];
+  // Longest pause between attempts, and the run of equal heights that counts
+  // as the thread having stopped moving.
+  const THREAD_QUIET_MS = 1200;
+  const THREAD_QUIET_POLLS = 4;
   const POLL_STEP_MS = 30;
 
   function sleep(ms) {
@@ -620,33 +649,59 @@
   }
 
   /**
-   * The stretch of the conversation the shell has on screen, as the first and
-   * last positions and the turn element at each end.
+   * The mounted turns on either side of `position`: the nearest one before it
+   * and the nearest one after.
    *
-   * Only turns with a real height count. This shell pins the first and last
-   * turns of a thread in the DOM permanently, as scroll anchors laid out at
-   * zero height — on a 20-prompt thread the mounted set reads {0, 1, 18, 19}
-   * while you sit at the top. Counting those, the span covers the whole
-   * conversation, every target looks like it is already on screen, and the
-   * hunt concludes there is nowhere to scroll.
+   * Replaces a span over the whole mounted set, which was only ever right
+   * while that set was a contiguous run. It is not. The shell remounts in
+   * windows, and mid-remount the mounted turns can straddle the wanted one
+   * with a hole where it belongs; a span read that as "already on screen" and
+   * ended the hunt without scrolling at all, which is a click that does
+   * nothing. Neighbours also give the step a better aim: walk past the one on
+   * the side we are coming from and the next thing the shell mounts is what
+   * lies in the gap.
+   *
+   * Only turns with a real height count. A shell that pins the first and last
+   * turns of a thread in the DOM as zero-height scroll anchors would offer
+   * them as neighbours, and stepping past an anchor goes nowhere.
    */
-  function mountedSpan() {
-    let lo = null;
-    let hi = null;
-    let loEl = null;
-    let hiEl = null;
+  function mountedNeighbours(position) {
+    let before = null;
+    let after = null;
     for (const item of mountedPositions()) {
       if (item.el.getBoundingClientRect().height <= 0) continue;
-      if (lo == null || item.position < lo) {
-        lo = item.position;
-        loEl = item.el;
-      }
-      if (hi == null || item.position > hi) {
-        hi = item.position;
-        hiEl = item.el;
+      if (item.position < position) {
+        if (!before || item.position > before.position) before = item;
+      } else if (item.position > position) {
+        if (!after || item.position < after.position) after = item;
       }
     }
-    return lo == null ? null : { lo, hi, loEl, hiEl };
+    return { before, after };
+  }
+
+  /**
+   * Wait for the thread to stop changing height.
+   *
+   * The shell forgets heights it has already measured. On one thread
+   * scrollHeight read 19013 at the top, collapsed to 4628 when a jump made it
+   * remount the middle at estimates, and settled at 22623 once those were
+   * measured — the same thread, three times over, inside a second. Hunting
+   * through that is hunting in a coordinate system being rewritten underneath,
+   * and the turn found at one moment is unmounted at the next. One pause is
+   * worth more than several attempts.
+   */
+  async function quietenThread(deadline) {
+    const scroller = findScroller();
+    if (!scroller) return;
+    const until = Math.min(deadline, Date.now() + THREAD_QUIET_MS);
+    let last = -1;
+    let steady = 0;
+    while (Date.now() < until && steady < THREAD_QUIET_POLLS) {
+      const height = scroller.scrollHeight;
+      steady = height === last ? steady + 1 : 0;
+      last = height;
+      await sleep(SETTLE_POLL_MS);
+    }
   }
 
   function targetPosition(entry) {
@@ -686,19 +741,54 @@
     return true;
   }
 
+  // Elements worth looking for a thread scroller around, across the shells.
+  const SCROLLER_ANCHOR_SELECTOR =
+    "[data-message-id], [data-message-role], [data-conversation-role]";
+
+  // Scrolls, and has a viewport to scroll in. The second half is what rules
+  // out a retired container: it measures zero in both directions, so a turn
+  // left inside it is in the document without being anywhere on the page.
+  function scrollsVertically(el) {
+    if (!el.clientHeight) return false;
+    if (el.scrollHeight <= el.clientHeight + 32) return false;
+    const overflowY = getComputedStyle(el).overflowY;
+    return overflowY === "auto" || overflowY === "scroll";
+  }
+
+  /**
+   * The element the thread scrolls in.
+   *
+   * Chosen by measuring every candidate rather than by taking the first turn
+   * in the document, because changing conversation does not reuse one
+   * container: the shell keeps two and swaps which is live, leaving the other
+   * in the document, collapsed to 0x0, still holding a turn from the
+   * conversation just left. Measured live across a pair of threads, opening
+   * one put the live container first and switching to the other put it
+   * second — so taking the first match sent every scroll to a dead element
+   * roughly half the time. The sidebar then did nothing at all: the hunt
+   * wrote scrollTop to something that cannot scroll, read the thread as
+   * never moving, and gave up. One switch in either direction and no click
+   * worked again, which is how it was reported.
+   *
+   * Of the scrollable ancestors found, the tallest wins. A retired container
+   * has none, and during a cross-fade the one with the real viewport is the
+   * one the reader is looking at.
+   */
   function findScroller() {
-    const anchor =
-      document.querySelector("[data-message-id]") ||
-      document.querySelector("[data-message-role]") ||
-      document.querySelector("[data-conversation-role]") ||
-      CGXDom.conversationRoot();
-    let el = anchor?.parentElement;
-    while (el && el !== document.body) {
-      if (el.scrollHeight > el.clientHeight + 32) {
-        const overflowY = getComputedStyle(el).overflowY;
-        if (overflowY === "auto" || overflowY === "scroll") return el;
+    let best = null;
+    for (const anchor of document.querySelectorAll(SCROLLER_ANCHOR_SELECTOR)) {
+      for (let el = anchor.parentElement; el && el !== document.body; el = el.parentElement) {
+        if (!scrollsVertically(el)) continue;
+        if (!best || el.clientHeight > best.clientHeight) best = el;
+        break;
       }
-      el = el.parentElement;
+    }
+    if (best) return best;
+
+    // No mounted turn to go by — a thread still rendering, or one short
+    // enough that nothing scrolls.
+    for (let el = CGXDom.conversationRoot()?.parentElement; el && el !== document.body; el = el.parentElement) {
+      if (scrollsVertically(el)) return el;
     }
     return document.scrollingElement || document.documentElement;
   }
@@ -714,6 +804,20 @@
       return 0;
     }
     return scroller.getBoundingClientRect?.().top || 0;
+  }
+
+  /**
+   * Where the top of the thread is, for a turn being scrolled to.
+   *
+   * Not zero: the shell states scroll-padding-top on its scroller — 80px
+   * measured live, clearing the 52px fixed header — and that is the inset
+   * scrollIntoView aligns to, so it is also what the reader sees as the top
+   * of the page. Reading it rather than hard-coding it keeps the two in step
+   * if the header changes, and yields 0 on a shell that sets nothing.
+   */
+  function scrollGoal(scroller) {
+    const declared = parseFloat(getComputedStyle(scroller).scrollPaddingTop);
+    return Number.isFinite(declared) ? declared : 0;
   }
 
   /**
@@ -767,7 +871,7 @@
    * second, during which the span does not budge. Reading that as the end of
    * the thread is what made a far click do nothing.
    */
-  async function huntForMessage(entry) {
+  async function huntForMessage(entry, live, deadline, allowSeek) {
     if (!entry.messageId) return null;
     const position = targetPosition(entry);
     if (position == null) return null;
@@ -775,37 +879,37 @@
     const scroller = findScroller();
     if (!scroller) return null;
     let stalled = 0;
-    let seeded = false;
-    let previousSpan = "";
+    let seeded = allowSeek === false;
+    let previous = "";
 
     for (let attempt = 0; attempt < HUNT_ATTEMPTS; attempt++) {
+      if (live && !live()) return null;
+      if (deadline && Date.now() >= deadline) break;
       const found = messageElement(entry.messageId);
       if (found) return found;
 
-      const span = mountedSpan();
-      if (!span) break;
+      const { before, after } = mountedNeighbours(position);
+      if (!before && !after) break;
 
-      // Inside the mounted span yet absent from the DOM: scrolling further in
-      // either direction cannot produce it.
-      if (position >= span.lo && position <= span.hi) break;
-
-      const up = position < span.lo;
+      // Step toward the target from whichever side of it we are on.
+      const up = !before;
+      const neighbour = up ? after : before;
       // Far away and nothing known yet: guess once, then walk. Close by, walk
       // from the start — the walk would arrive in a pass or two anyway, and a
       // guess could only throw it off.
-      const distance = up ? span.lo - position : position - span.hi;
+      const distance = up ? after.position - position : position - before.position;
       if (!seeded && distance > 2 && seekNear(scroller, entry)) {
         seeded = true;
       } else {
-        const edge = CGXDom.turnBlock(up ? span.loEl : span.hiEl);
+        const edge = CGXDom.turnBlock(neighbour.el);
         if (!edge) break;
         stepPast(scroller, edge, up);
       }
 
-      const spanKey = `${span.lo}:${span.hi}`;
-      stalled = spanKey === previousSpan ? stalled + 1 : 0;
+      const reading = `${before ? before.position : "-"}:${after ? after.position : "-"}`;
+      stalled = reading === previous ? stalled + 1 : 0;
       if (stalled >= HUNT_STALL_PASSES) break;
-      previousSpan = spanKey;
+      previous = reading;
 
       const landed = await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS);
       if (landed) return landed;
@@ -814,44 +918,92 @@
   }
 
   /**
-   * Bring a turn to rest near the top of the viewport.
+   * Hold a turn at the top of the thread while the thread settles.
    *
-   * Scrolling to a turn is not a single operation. Landing there makes ChatGPT
-   * mount the turns around it, which changes the height of everything above
-   * and shifts the target out from under the scroll — a smooth scroll gets
-   * abandoned mid-flight and stops short, which is why a jump used to need a
-   * second click. So: jump instantly, let the thread relayout, look at where
-   * the target actually ended up, and correct until it stays put.
+   * Aligning once is not enough, and that is the whole of the second-click
+   * complaint. The shell mounts a turn at an estimated height and measures it
+   * a tick later; when the turn is above the one being read the correction
+   * adds content above it, and the shell's own scroll compensation does not
+   * always cover it. Traced live on an 18-prompt thread with answers
+   * expanded, clicking one prompt:
+   *
+   *   t=57ms    scrollTop 11087 -> 8091   prompt at 80px      <- aligned
+   *   t=521ms   scrollHeight +4201        prompt at 80px      <- compensated
+   *   t=644ms   scrollHeight +2544        prompt gone
+   *
+   * The prompt ended 2.9k pixels above the viewport, unmounted, and the only
+   * thing wrong with the alignment was that it had already finished. Clicking
+   * again worked because the heights were known by then, which is exactly
+   * what was reported: right on the second click, and fine when answers are
+   * collapsed and the estimates are nearly right.
+   *
+   * So: re-assert the position every poll for as long as the thread may still
+   * move. Corrections are arithmetic writes rather than scrollIntoView, which
+   * does not update scrollTop before the next task — see stepPast.
+   *
+   * Two ways to be settled short of the mark, both honest: the scroller is at
+   * its limit, so the last turns cannot rise further, or it is at zero, where
+   * the first turn already sits as high as it goes.
+   *
+   * Reports "lost" rather than hunting itself. A turn can be torn out from
+   * under the hold — when a jump makes the shell mount a wide slice at
+   * estimated heights, measuring them multiplied one thread from 4628 to
+   * 22623 pixels, and the anchor correction left the target unmounted a
+   * screenful away. Handing that back to revealEntry keeps the hunt in one
+   * place and lets it run with the rest of the click's budget.
    */
-  async function settleOnElement(entry, initial) {
-    let el = initial;
+  async function holdAtTop(entry, initial, live, deadline, onSwap) {
     const scroller = findScroller();
-    for (let pass = 0; pass < SETTLE_PASSES; pass++) {
-      if (!el?.isConnected) {
-        el = entry.messageId ? await waitFor(() => messageElement(entry.messageId), HUNT_MOUNT_TIMEOUT_MS) : null;
-        if (!el) return null;
-      }
-
-      const rect = el.getBoundingClientRect();
-      const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
-      const restingNearTop = rect.top >= 0 && rect.top <= Math.max(120, viewportHeight * 0.5);
-      if (restingNearTop) return el;
-
-      // The last turns of a thread cannot be brought to the top — there is
-      // not a screenful below them to scroll up, exactly as the final line of
-      // a document cannot be. Once the scroller is at its limit and the turn
-      // is on screen, this is as settled as it gets; pressing on just spins.
-      const atLimit =
-        scroller && scroller.scrollTop >= scroller.scrollHeight - scroller.clientHeight - 2;
-      if (atLimit && rect.top >= 0 && rect.bottom <= viewportHeight) return el;
-
-      // "auto", never "smooth" — an instant scroll cannot be interrupted by
-      // the relayout it triggers.
-      el.scrollIntoView({ behavior: "auto", block: "start" });
-      await sleep(SETTLE_PAUSE_MS);
-      if (entry.messageId) el = messageElement(entry.messageId) || el;
+    if (!scroller) return { el: initial, status: "placed" };
+    const goal = scrollGoal(scroller);
+    let el = initial;
+    let taken = false;
+    const surrender = () => {
+      taken = true;
+    };
+    for (const type of READER_EVENTS) {
+      window.addEventListener(type, surrender, { capture: true, passive: true });
     }
-    return el;
+    try {
+      const until = Math.min(deadline, Date.now() + SETTLE_WINDOW_MS);
+      while (Date.now() < until) {
+        if (taken) return { el, status: "taken" };
+        if (live && !live()) return { el, status: "stale" };
+
+        const here = entry.messageId ? messageElement(entry.messageId) : el;
+        if (here) {
+          // The shell rebuilds a turn's nodes as it remounts, so the element
+          // in hand goes stale while the turn itself stays put. Following it
+          // keeps the highlight on what the reader is actually looking at,
+          // rather than on a node that has left the document.
+          if (here !== el) {
+            el = here;
+            if (onSwap) onSwap(el);
+          }
+        } else {
+          el = await waitFor(() => messageElement(entry.messageId), SETTLE_REMOUNT_MS);
+          if (!el) return { el: null, status: "lost" };
+        }
+
+        const offset = el.getBoundingClientRect().top - scrollerOrigin(scroller) - goal;
+        const limit = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        const grounded =
+          (offset > 0 && scroller.scrollTop >= limit - 1) ||
+          (offset < 0 && scroller.scrollTop <= 0);
+        // At the mark or a hair below it, never above: a turn sitting higher
+        // than the inset is clipped by the header, which is a miss and not a
+        // rounding error.
+        const placed = (offset >= 0 && offset <= SETTLE_SLACK_PX) || grounded;
+        if (!placed) scroller.scrollTop += offset;
+
+        await sleep(SETTLE_POLL_MS);
+      }
+      return { el, status: "placed" };
+    } finally {
+      for (const type of READER_EVENTS) {
+        window.removeEventListener(type, surrender, { capture: true });
+      }
+    }
   }
 
   function flashElement(el) {
@@ -861,22 +1013,61 @@
     setTimeout(() => el?.classList?.remove("cgx-highlight"), 1300);
   }
 
-  let revealInFlight = false;
+  // A reveal now runs for as long as it takes the thread to settle, so a
+  // second click cannot simply be dropped the way an in-flight flag dropped
+  // it: the reader who clicks again is saying "not that one, this one", and
+  // the hunt and the hold both stop as soon as they see they are stale.
+  let revealGeneration = 0;
   async function revealEntry(entry) {
-    if (!entry || revealInFlight) return;
-    revealInFlight = true;
-    try {
+    if (!entry) return;
+    const mine = ++revealGeneration;
+    const live = () => mine === revealGeneration;
+    const deadline = Date.now() + REVEAL_DEADLINE_MS;
+    let flashed = false;
+
+    let attempts = 0;
+    while (Date.now() < deadline && live()) {
       let el = entry.el?.isConnected ? entry.el : messageElement(entry.messageId);
-      if (!el) el = await huntForMessage(entry);
-      if (!el) return;
-      el = (await settleOnElement(entry, el)) || el;
-      if (!el.isConnected) return;
-      entry.el = el;
-      // Deliberately does not unfold the answer. Jumping to a prompt is
-      // navigation; undoing a fold the reader asked for is not part of it.
-      flashElement(el);
-    } finally {
-      revealInFlight = false;
+      if (!el) {
+        attempts++;
+        // Seeded on the first attempt only. The seek is a cold guess at how
+        // far down the thread a prompt lies, and repeating it is what turned
+        // one awkward jump into a loop that never ended: the guess lands
+        // somewhere the shell answers by mounting a wide slice at estimated
+        // heights, measuring those multiplies the thread's height, the anchor
+        // correction throws the viewport clear of the target — and seeking
+        // again starts the same sequence over. After the first attempt we
+        // have been there, so walking from where we are converges instead.
+        el = await huntForMessage(entry, live, deadline, attempts === 1);
+      }
+      if (!live()) return;
+      if (!el) {
+        await quietenThread(deadline);
+        continue;
+      }
+
+      if (!flashed) {
+        // Flashed on arrival rather than once the thread settles, so a click
+        // answers at once even while heights are still being restated.
+        // Deliberately does not unfold the answer: jumping to a prompt is
+        // navigation, and undoing a fold the reader asked for is not part of
+        // it.
+        flashElement(el);
+        flashed = true;
+      }
+
+      const { el: settled, status } = await holdAtTop(entry, el, live, deadline, flashElement);
+      if (!live()) return;
+      if (status === "lost") {
+        // The shell took it away mid-hold. Go and find it again rather than
+        // leaving the reader where the drift dropped them — this is the retry
+        // they used to have to perform by clicking a second time.
+        entry.el = null;
+        await quietenThread(deadline);
+        continue;
+      }
+      if (settled?.isConnected) entry.el = settled;
+      return;
     }
   }
 
@@ -916,21 +1107,49 @@
     staleGuardUntil = Date.now() + STALE_GUARD_MS;
   }
 
+  /**
+   * Whether a turn belongs to the thread on screen.
+   *
+   * The snapshot above covers the moment of a switch. This covers everything
+   * after it: the container the shell retires stays in the document for as
+   * long as the tab lives, so once the four-second guard lapsed a rescan
+   * indexed its turns into the conversation now showing. Measured live,
+   * pressing Refresh on an eight-prompt thread shortly after switching to it
+   * listed eleven, the last three belonging to the thread left behind.
+   *
+   * Structural rather than timed, so it cannot lapse. When there is no thread
+   * container to speak of — a short conversation, or a shell that scrolls the
+   * document — every turn is in the live thread by definition.
+   */
+  function inLiveThread(el, scroller) {
+    if (
+      !scroller ||
+      scroller === document.scrollingElement ||
+      scroller === document.documentElement ||
+      scroller === document.body
+    ) {
+      return true;
+    }
+    return scroller.contains(el);
+  }
+
   function dropStaleTurns(scan) {
-    if (!staleMessageKeys) return scan;
-    if (Date.now() > staleGuardUntil) {
+    const scroller = findScroller();
+    const guarding = !!staleMessageKeys && Date.now() <= staleGuardUntil;
+    if (staleMessageKeys && !guarding) {
       // Safety valve: never let the guard wedge the sidebar shut, e.g. if the
       // incoming conversation happens to be the one we just left.
       staleMessageKeys = null;
-      return scan;
     }
 
     const keep = scan.turns.filter((t) => {
+      if (!inLiveThread(t.el, scroller)) return false;
+      if (!guarding) return true;
       const key = CGXDom.stableKey(t.el);
       return key == null || !staleMessageKeys.has(key);
     });
     if (keep.length === scan.turns.length) {
-      staleMessageKeys = null;
+      if (guarding) staleMessageKeys = null;
       return scan;
     }
 
@@ -1051,9 +1270,14 @@
     // Drop anything the API didn't list. A prompt that is on screen right now
     // is on the active branch by definition, so it survives even if it arrived
     // after the fetch; the rest are abandoned edit branches or leftovers from
-    // a conversation we already navigated away from.
+    // a conversation we already navigated away from. "On screen" has to mean
+    // the thread being shown and not merely still in the document: a turn in
+    // the container the shell has retired is connected for as long as the tab
+    // lives, and reading that as on screen is what kept a leftover listed.
+    const scroller = findScroller();
     for (const [id, entry] of Array.from(indexById)) {
-      if (keep.has(id) || entry.el?.isConnected) continue;
+      if (keep.has(id)) continue;
+      if (entry.el?.isConnected && inLiveThread(entry.el, scroller)) continue;
       indexById.delete(id);
     }
   }

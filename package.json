@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-navigator-ext",
-  "version": "1.2.2",
+  "version": "1.2.4",
   "private": true,
   "description": "Chrome extension: jump between questions, fold long answers, stay focused.",
   "scripts": {
